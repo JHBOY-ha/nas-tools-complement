@@ -36,6 +36,7 @@ from app.filter import Filter
 from app.helper import SecurityHelper, MetaHelper, ChromeHelper, ThreadHelper, DbHelper
 from app.indexer import Indexer
 from app.library import MediaLibrary
+from app.media import DouBan
 from app.media.doubanapi import DoubanWeb
 from app.media.meta import MetaInfo
 from app.mediaserver import WebhookEvent, MediaServer
@@ -871,16 +872,28 @@ def douban_tv():
                            FilterConf=ModuleConf.DISCOVER_FILTER_CONF.get('douban_tv'))
 
 
+@App.route('/douban/cover', endpoint='douban_cover')
 @App.route('/douban/subject/<int:subject_id>/preview')
 @login_required
-def douban_subject_preview(subject_id):
-    url = DoubanWeb().subject_preview(subject_id)
-    if not url:
-        return "", 404
-    response = redirect(url)
-    # 预览地址有时效，重新请求时需要取当时的签名。
-    response.cache_control.no_store = True
-    return response
+def douban_subject_preview(subject_id=None):
+    douban = DoubanWeb()
+    url = douban.subject_preview(subject_id) if subject_id is not None else request.args.get("url")
+    image = douban.cover_image(url)
+    if not image and subject_id is not None:
+        # 分享页可能只返回验证跳转，缺图的卡片仍可从同一作品的详情取封面。
+        try:
+            detail = DouBan().get_douban_detail(str(subject_id)) or {}
+        except ValueError:  # 上游返回 HTML 而非 JSON 时按缺图处理。
+            detail = {}
+        pic = detail.get("pic") or {}
+        alternative = detail.get("cover_url") or pic.get("normal") or pic.get("large")
+        if alternative and alternative != url:
+            image = douban.cover_image(alternative)
+    if not image:
+        return "", 404, {"Cache-Control": "no-store"}
+    content, mime = image
+    return content, 200, {"Content-Type": mime, "Cache-Control": "private, max-age=3600",
+                          "X-Content-Type-Options": "nosniff"}
 
 
 @App.route('/tmdb_movie', methods=['POST', 'GET'])

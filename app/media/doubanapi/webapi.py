@@ -17,6 +17,8 @@ class DoubanWeb(object):
     _search_base = "https://search.douban.com"
     _page_limit = 50
     _timout = 5
+    _cover_url = re.compile(r"https://[a-z0-9-]+\.doubanio\.com/(?:view/|dae/screenshot/image/)[^\s\\#]+",
+                            re.ASCII | re.IGNORECASE)
 
     _weburls = {
         # 详情
@@ -218,10 +220,27 @@ class DoubanWeb(object):
         page = etree.HTML(response.content)
         if page is not None:
             url = page.xpath('string(//meta[@property="og:image"]/@content)')
-            # 只向豆瓣图片域名跳转，完整保留来源页面给出的路径和签名。
-            if re.fullmatch(r"https://[a-z0-9-]+\.doubanio\.com/view/photo/[^\s\\#]+", url):
+            if cls._cover_url.fullmatch(url):
                 return url
         return None
+
+    @classmethod
+    def cover_image(cls, url):
+        if not cls._cover_url.fullmatch(url or ""):
+            return None
+        # 豆瓣 CDN 会以 418 拒绝没有来源页的请求。保留原始签名，且不跟随 CDN 跳转。
+        client = RequestUtils(referer=f"{cls._movie_base}/", timeout=cls._timout, isolated=True,
+                              max_bytes=5 * 1024 * 1024)
+        try:
+            response = client.get_res(url, allow_redirects=False)
+        except ValueError:  # 图片超过传输上限时，交由卡片尝试备用封面。
+            return None
+        if response is None or response.status_code != 200 or not response.content:
+            return None
+        mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if mime not in ("image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"):
+            return None
+        return response.content, mime
 
     @classmethod
     @lru_cache(maxsize=10)

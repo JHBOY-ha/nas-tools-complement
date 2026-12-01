@@ -26,6 +26,12 @@ export class Golbal {
   static noImage = "../static/img/no-image.png";
   static noImage_person = "../static/img/person.png";
 
+  static poster_image_url(value) {
+    const cover = /^(?:https?:)?\/\/([a-z0-9-]+\.doubanio\.com\/(?:view\/|dae\/screenshot\/image\/).+)$/i.exec(value);
+    // 浏览器不能为跨站图片指定豆瓣来源页，交给同源接口读取原始路径和签名。
+    return cover ? `/douban/cover?url=${encodeURIComponent("https://" + cover[1])}` : value;
+  }
+
   // 转换传值的空字符情况
   static repNull(value) {
     if (!value || value == "None" || value == "null" || value == "undefined") {

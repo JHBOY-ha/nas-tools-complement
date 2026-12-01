@@ -121,7 +121,7 @@ export class NormalCard extends observeState(CustomElement) {
   render() {
     const doubanId = /^DB:([0-9]+)$/.exec(this.tmdb_id);
     const preview = doubanId ? `/douban/subject/${doubanId[1]}/preview` : undefined;
-    const poster = this._fallback_image || this.image || preview || Golbal.noImage;
+    const poster = this._fallback_image || Golbal.poster_image_url(this.image) || preview || Golbal.noImage;
     return html`
       <div class="card card-sm lit-normal-card rounded-4 cursor-pointer ratio shadow-sm"
            @click=${() => { if (Golbal.is_touch_device()){ cardState.more_id = this._card_id } } }
