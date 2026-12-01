@@ -44,8 +44,12 @@ class MediaFileSubtitles:
             path = subtitle.find_downloaded_subtitle(item)
             try:
                 current = (path, self._identity(path)) if path and not os.path.islink(path) else None
-                # A valid prefix may still be downloading. Require an unchanged
-                # file across polls before publishing it next to the library video.
+                if current and os.path.splitext(path)[1].lower() == ".sub":
+                    index = os.path.splitext(path)[0] + ".idx"
+                    if os.path.lexists(index):
+                        current += (self._identity(index),)
+                # A valid prefix may still be downloading. VobSub's index
+                # can keep growing after its picture data has settled.
                 if current and current == previous and SubtitleHealth.validate_subtitle(path).get("valid"):
                     return path
                 previous = current

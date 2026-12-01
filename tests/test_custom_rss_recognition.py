@@ -71,3 +71,48 @@ class CustomRssRecognitionTest(TestCase):
         self.poll()
         self.assertEqual(2, self.recognize.call_count)
         self.assertEqual([8], self.downloader.check_exists_medias.call_args.kwargs["meta_info"].get_episode_list())
+
+    def test_large_feed_reuses_matches_and_drops_departed_entries(self):
+        articles = [dict(self.article, enclosure=f"offline:{n}") for n in range(300)]
+        self.checker._RssChecker__parse_userrss_result.return_value = articles
+        self.downloader.check_exists_medias.return_value = (True, {}, [])
+        with patch("app.rsschecker.log.info"):
+            self.poll()
+            self.assertEqual(self.recognize.call_count, 300)
+            self.poll()
+            self.assertEqual(self.recognize.call_count, 300)
+            self.assertEqual(self.downloader.check_exists_medias.call_count, 600)
+            self.checker._RssChecker__parse_userrss_result.return_value = articles[1:]
+            self.poll()
+            self.checker._RssChecker__parse_userrss_result.return_value = articles
+            self.poll()
+            self.assertEqual(self.recognize.call_count, 301)
+            self.checker._RssChecker__parse_userrss_result.return_value = []
+            self.poll()
+            self.checker._RssChecker__parse_userrss_result.return_value = articles[:1]
+            self.poll()
+            self.assertEqual(self.recognize.call_count, 302)
+
+    def test_cached_identity_expires_even_if_it_is_seen_every_poll(self):
+        self.downloader.check_exists_medias.return_value = (True, {}, [])
+        with patch("app.rsschecker.time", monotonic=Mock(return_value=1)) as clock:
+            self.poll()
+            clock.monotonic.return_value += 3600
+            self.poll()
+            clock.monotonic.return_value += 24 * 3600
+            self.poll()
+        self.assertEqual(self.recognize.call_count, 2)
+
+    def test_late_poll_cannot_evict_matches_from_a_newer_feed(self):
+        parser = self.checker._RssChecker__parse_userrss_result
+        self.downloader.check_exists_medias.return_value = (True, {}, [])
+        def late_response(_task):
+            parser.side_effect = None
+            parser.return_value = [dict(self.article, enclosure="offline:new")]
+            self.poll()
+            return [self.article]
+        parser.side_effect = late_response
+        self.poll()
+        self.assertEqual(self.recognize.call_count, 2)
+        self.poll()
+        self.assertEqual(self.recognize.call_count, 2)

@@ -232,6 +232,61 @@ class DatabaseGovernanceTest(DatabaseCase):
         with self.db.read_snapshot():
             self.assertEqual(self.db.query(SUBTITLETASK).one().CURRENT_ITEM, '119.mkv')
 
+    def test_library_pages_reuse_filename_matches_until_history_commit_or_media_rename(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.library import MediaLibrary
+        from app.utils.types import MediaType, RmtMode, SyncType
+
+        helper = DbHelper()
+        helper._db = self.db
+        rows = [SimpleNamespace(ITEM_ID=str(i), LIBRARY='lib', ITEM_TYPE='Movie', TITLE=f'Title {i}',
+                                ORGIN_TITLE='', YEAR='2024', TMDBID=str(i + 100), IMDBID='',
+                                PATH=f'/server/{stem}.mkv', JSON='{}')
+                for i, stem in enumerate(('Arrival', 'Arr', 'Another movie'))]
+        def page(number, server='emby'):
+            library = MediaLibrary.__new__(MediaLibrary)
+            library.dbhelper = helper
+            library.media_server = Mock()
+            library.media_server.get_type.return_value = SimpleNamespace(value='emby')
+            library.mediadb = Mock()
+            library.mediadb.list_items.return_value = rows
+            library.category = Mock(get_movie_categorys=lambda: [], get_tv_categorys=lambda: [],
+                                    get_anime_categorys=lambda: [])
+            return library.list_items({'page_size': 1, 'page': number, 'server': server})['items'][0]
+
+        with self.db.write_transaction() as session:
+            session.add_all([
+                TRANSFERHISTORY(ID=1, TYPE='电影', DATE='2020', DEST_PATH='/library',
+                                DEST_FILENAME='Edition.ARRIVAL.2016.mkv'),
+                TRANSFERHISTORY(ID=2, TYPE='电视剧', DATE='2021', DEST_PATH='/other',
+                                DEST_FILENAME='Arr.mkv')])
+        with patch.object(helper, 'get_transfer_histories_with_dest', wraps=helper.get_transfer_histories_with_dest) as reads:
+            self.assertEqual(page(1)['target_path'], '/library/Edition.ARRIVAL.2016.mkv')
+            self.assertEqual(page(2)['target_path'], '/library/Edition.ARRIVAL.2016.mkv')
+            self.assertFalse(page(3)['linked'])
+            self.assertTrue(page(1, 'jellyfin')['linked'])
+            self.assertEqual(reads.call_count, 1)
+            with self.assertRaises(RuntimeError):
+                with self.db.write_transaction():
+                    helper.delete_transfer_log_by_id(1)
+                    raise RuntimeError('rollback')
+            self.assertTrue(page(1)['linked'])
+            self.assertEqual(reads.call_count, 1)
+            self.assertTrue(helper.delete_transfer_log_by_id(1))
+            self.assertFalse(page(2)['linked'])
+            self.assertEqual(reads.call_count, 2)
+            media = SimpleNamespace(type=MediaType.MOVIE, tmdb_info={'id': 500}, tmdb_id=500,
+                                    title='Different title', year='2016', category='电影',
+                                    get_season_episode_string=lambda: '')
+            self.assertTrue(helper.insert_transfer_history(SyncType.MAN, RmtMode.COPY, '/input/a.mkv',
+                                                          '/library/New Cut.mkv', '/library', media))
+            self.assertFalse(page(1)['linked'])
+            self.assertEqual(reads.call_count, 3)
+            rows[0].PATH = '/server/Cut.mkv'
+            self.assertEqual(page(1)['target_path'], '/library/New Cut.mkv')
+            self.assertEqual(reads.call_count, 3)
+
     def test_fixed_runtime_matrix_does_not_accept_intermediate_unpatched_versions(self):
         for version in ((3, 44, 6), (3, 50, 7), (3, 51, 3), (3, 53, 1)):
             self.assertTrue(wal_runtime_supported(version))

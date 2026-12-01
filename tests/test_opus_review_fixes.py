@@ -122,6 +122,29 @@ class ReviewTransferTest(TestCase):
             self.assertEqual(list(Path(root).iterdir()), [target])
             transfer.assert_not_called()
 
+    def test_move_keeps_source_if_either_file_is_replaced_before_cleanup(self):
+        from app.media.meta.extra_transfer import publish_exclusive
+        from app.utils.types import RmtMode
+        for phase in ('record', 'finalize'):
+            for replaced in ('source', 'target'):
+                with self.subTest(phase=phase, replaced=replaced), tempfile.TemporaryDirectory() as root:
+                    source, target = Path(root) / 'source.mkv', Path(root) / 'target.mkv'
+                    source.write_bytes(b'original')
+                    replacement = Path(root) / 'replacement.mkv'
+                    replacement.write_bytes(b'new data')
+                    os.utime(replacement, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+
+                    def complete(step):
+                        if step == phase:
+                            os.replace(replacement, source if replaced == 'source' else target)
+                        return True if step == 'record' else 0
+
+                    with self.assertRaises(OSError):
+                        publish_exclusive(str(source), str(target), RmtMode.MOVE, Mock(),
+                                          lambda: complete('record'), lambda: complete('finalize'))
+                    self.assertEqual(source.read_bytes(), b'new data' if replaced == 'source' else b'original')
+                    self.assertEqual(target.read_bytes(), b'new data' if replaced == 'target' else b'original')
+
 
 class ReviewWebTest(TestCase):
     def setUp(self):

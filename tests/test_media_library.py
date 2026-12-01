@@ -519,7 +519,7 @@ class MediaLibraryTest(TestCase):
         library.media_server = Mock()
         library.media_server.get_type.return_value = types.SimpleNamespace(value="emby")
         library.mediadb = Mock()
-        library.mediadb.list_items.return_value = [1, 2, 3]
+        library.mediadb.list_items.return_value = [types.SimpleNamespace(ID=i, PATH=f"/m/{i}.mkv") for i in (1, 2, 3)]
         library.dbhelper = Mock()
         library.dbhelper.get_transfer_histories_with_dest.return_value = []
         items = {
@@ -528,7 +528,7 @@ class MediaLibraryTest(TestCase):
             3: dict(id="3", title="星际迷航", original_title="Star Trek", year="2009")
         }
         def build(row, **kwargs):
-            return dict(items[row], media_type="movie", category="电影", subtitle_status="unknown")
+            return dict(items[row.ID], media_type="movie", category="电影", subtitle_status="unknown")
         with patch.object(library, "_MediaLibrary__build_item", side_effect=build), \
                 patch.object(library, "_MediaLibrary__latest_audit_snapshots", return_value={"movie": {}}):
             for keyword, expected in [("星际", 2), (" INTERSTELLAR ", 1), ("2014", 1), ("不存在", 0)]:
@@ -1114,14 +1114,14 @@ class MediaLibraryTest(TestCase):
         library.media_server = Mock()
         library.media_server.get_type.return_value = types.SimpleNamespace(value="emby")
         library.mediadb = Mock()
-        library.mediadb.list_items.return_value = [1, 2, 3]
+        library.mediadb.list_items.return_value = [types.SimpleNamespace(ID=i, PATH=f"/m/{i}.mkv") for i in (1, 2, 3)]
         library.dbhelper = Mock()
         library.dbhelper.get_transfer_histories_with_dest.return_value = []
         statuses = {1: "unknown", 2: "has_chinese_external", 3: "unknown"}
 
         def build(row, **kwargs):
-            return dict(id=str(row), title=f"电影{row}", original_title="", year="2024",
-                        media_type="movie", category="电影", subtitle_status=statuses[row],
+            return dict(id=str(row.ID), title=f"电影{row.ID}", original_title="", year="2024",
+                        media_type="movie", category="电影", subtitle_status=statuses[row.ID],
                         media_streams=[], linked_episodes=[])
 
         def fill(item, snapshots, audit=None):
@@ -1148,16 +1148,17 @@ class MediaLibraryTest(TestCase):
         library.media_server = Mock()
         library.media_server.get_type.return_value = types.SimpleNamespace(value="emby")
         library.mediadb = Mock()
-        library.mediadb.list_items.return_value = list(range(len(entries)))
+        library.mediadb.list_items.return_value = [
+            types.SimpleNamespace(ID=i, PATH=f"/m/{i}.mkv") for i in range(len(entries))]
         library.dbhelper = Mock()
         library.dbhelper.get_transfer_histories_with_dest.return_value = []
 
         def build(row, **kwargs):
-            streams, _, _, media_type = entries[row][:4]
-            category = entries[row][4] if len(entries[row]) > 4 else "外语电影"
-            return dict(id=str(row), title=f"电影{row}", original_title="", year="2024",
+            streams, _, _, media_type = entries[row.ID][:4]
+            category = entries[row.ID][4] if len(entries[row.ID]) > 4 else "外语电影"
+            return dict(id=str(row.ID), title=f"电影{row.ID}", original_title="", year="2024",
                         media_type=media_type, category=category, media_streams=[],
-                        linked_episodes=[], target_path=f"/m/{row}.mkv",
+                        linked_episodes=[], target_path=row.PATH,
                         audio_language=MediaLibrary._MediaLibrary__audio_language(streams)
                         if media_type == "movie" else "")
 
@@ -1338,6 +1339,36 @@ class MediaLibraryTest(TestCase):
         item = library.list_items({})["items"][0]
         self.assertEqual(item["subtitle_status_source"], "audit")
         self.assertTrue(item["subtitle_status_checked_at"])
+
+    def test_filename_fallback_cost_for_unlinked_movies_is_bounded_by_history_size(self):
+        library = MediaLibrary.__new__(MediaLibrary)
+        library.category = self._AuditCategory()
+        library.media_server = Mock()
+        library.media_server.get_type.return_value = types.SimpleNamespace(value='emby')
+        library.mediadb, library.dbhelper = Mock(), Mock()
+        library.dbhelper.transfer_history_revision = object()
+        count = 100
+        library.mediadb.list_items.return_value = [
+            types.SimpleNamespace(ITEM_ID=str(i), ITEM_TYPE='Movie', LIBRARY='lib', TITLE=f'Film {i}',
+                                  ORGIN_TITLE='', TMDBID=str(i), IMDBID='', YEAR='2024',
+                                  PATH=f'/server/Film{i}.mkv', JSON='{}') for i in range(count)]
+        reads = []
+        class History(types.SimpleNamespace):
+            @property
+            def DEST_FILENAME(self):
+                reads.append(self.ID)
+                return f'Unrelated{self.ID}.mkv'
+        library.dbhelper.get_transfer_histories_with_dest.return_value = [
+            History(ID=i, TMDBID=count + i, TITLE=f'Other {i}', TYPE='电影') for i in range(count)]
+        first = library.list_items({'page': 1, 'page_size': 18})
+        self.assertEqual(first['total'], count)
+        self.assertFalse(any(item['linked'] for item in first['items']))
+        self.assertLessEqual(len(reads), count)
+        reads.clear()
+        second = library.list_items({'page': 2, 'page_size': 18})
+        self.assertEqual(second['items'][0]['id'], '18')
+        self.assertEqual(reads, [])
+        library.dbhelper.get_transfer_histories_with_dest.assert_called_once()
 
     def test_default_page_targets_24_paths_but_subtitle_filter_targets_candidates(self):
         class _ServerType:

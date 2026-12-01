@@ -107,6 +107,16 @@ class BlurayTransferTest(unittest.TestCase):
         self.assertEqual(inode, existing.stat().st_ino)
         self.assert_complete(self.destination)
 
+    def test_complete_copy_retry_compares_each_disc_member_once(self):
+        self.assertTrue(self.run_transfer()[0])
+        worker = get_io_pool('bulk')
+        with patch.object(worker, 'execute', wraps=worker.execute) as operations:
+            ok, message = self.run_transfer()
+        self.assertTrue(ok, message)
+        compared = [Path(call.kwargs['source']).relative_to(self.source).as_posix()
+                    for call in operations.call_args_list if call.args[0] == 'compare']
+        self.assertCountEqual(compared, self.contents.keys())
+
     def test_existing_different_files_fail_even_when_same_size(self):
         existing = self.destination / 'BDMV/STREAM/00001.m2ts'
         existing.parent.mkdir(parents=True)
@@ -342,6 +352,28 @@ class BlurayTransferTest(unittest.TestCase):
         ok, _ = self.run_transfer(RmtMode.MOVE)
         self.assertFalse(ok)
         self.assertEqual(source.read_bytes(), b'other')
+
+    def test_regular_move_retry_does_not_let_downloader_delete_replaced_video(self):
+        video = self.root / 'Arrival.2016.1080p.mkv'
+        video.write_bytes(b'original movie')
+        new_cut = self.root / 'new-cut.mkv'
+        new_cut.write_bytes(b'replacement movie')
+        save_history = self.transfer.dbhelper.insert_transfer_history
+
+        def replace_during_history(*args, **kwargs):
+            saved = save_history(*args, **kwargs)
+            os.replace(new_cut, video)
+            return saved
+
+        downloader, client = self.downloader()
+        client.get_transfer_task.return_value = [dict(path=str(video), id='movie-task', tags=[])]
+        with patch.object(self.transfer.dbhelper, 'insert_transfer_history', side_effect=replace_during_history):
+            downloader.transfer()
+        self.assertEqual(video.read_bytes(), b'replacement movie')
+        self.assertEqual(next(self.library.rglob('*.mkv')).read_bytes(), b'original movie')
+        client.delete_torrents.assert_not_called()
+        downloader.transfer()
+        client.delete_torrents.assert_not_called()
 
     def test_move_keeps_sources_if_target_replaced_during_commit(self):
         stream = 'BDMV/STREAM/00001.m2ts'

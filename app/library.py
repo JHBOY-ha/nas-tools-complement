@@ -23,6 +23,8 @@ from config import Config, RMT_MEDIAEXT, RMT_SUBEXT
 
 
 class MediaLibrary:
+    _history_index_lock = threading.Lock()
+    _history_index_cache = None
     _subtitle_audit_filename = "subtitle-audit-history.json"
     _subtitle_audit_lock = threading.RLock()
     _subtitle_audit_store_cache = None
@@ -88,8 +90,7 @@ class MediaLibrary:
         if audio_language not in self.audio_language_filters:
             audio_language = "all"
         rows = self.mediadb.list_items(server_type=server_type)
-        transfer_histories = self.dbhelper.get_transfer_histories_with_dest()
-        transfer_history_index = self.__build_transfer_history_index(transfer_histories)
+        transfer_history_index = self.__listing_history_index(server_type, rows) if rows else {}
         items = []
         library_total = 0
         categories = {"movie": set(), "tv": set(), "anime": set()}
@@ -1414,6 +1415,8 @@ class MediaLibrary:
             candidates = (histories.get("tmdb") or {}).get((group, row_tmdbid)) if row_tmdbid else None
             if not candidates and row_title:
                 candidates = (histories.get("title") or {}).get((group, row_title))
+            if not candidates and "filename" in histories:
+                candidates = histories["filename"].get((group, row_path_name))
             histories = candidates or histories.get("all") or []
         for history in histories:
             history_media_type = self.__history_media_type(history.TYPE)
@@ -1435,6 +1438,31 @@ class MediaLibrary:
                 seen_ids.add(history.ID)
         return matches
 
+    def __listing_history_index(self, server_type, rows):
+        names = frozenset(os.path.splitext(os.path.basename(row.PATH))[0].lower()
+                          for row in rows if row.PATH)
+        revision = getattr(self.dbhelper, "transfer_history_revision", None)
+        if revision is None:
+            history = self.__build_transfer_history_index(self.dbhelper.get_transfer_histories_with_dest())
+            return self.__index_listing_filenames(history, names)
+        server = server_type.lower()
+        with self._history_index_lock:
+            cached = MediaLibrary._history_index_cache
+            if cached is None or cached["revision"] != revision:
+                histories = self.dbhelper.get_transfer_histories_with_dest(library_columns=True)
+                cached = {"revision": revision, "history": self.__build_transfer_history_index(histories),
+                          "servers": {}}
+                MediaLibrary._history_index_cache = cached
+            # The three supported servers share the same immutable history rows.
+            # A media rename rebuilds only that server's substring lookup.
+            by_server = cached["servers"]
+            previous = by_server.get(server)
+            if previous is not None and previous[0] == names:
+                return previous[1]
+            index = self.__index_listing_filenames(cached["history"], names)
+            by_server[server] = (names, index)
+            return index
+
     @classmethod
     def __build_transfer_history_index(cls, histories):
         index = {"all": histories or [], "tmdb": {}, "title": {}}
@@ -1450,6 +1478,42 @@ class MediaLibrary:
             if title:
                 index["title"].setdefault((group, title), []).append(history)
         return index
+
+    @classmethod
+    def __index_listing_filenames(cls, history_index, names):
+        # Historical matching accepts a media stem anywhere inside the destination
+        # name. Index all requested stems together, including overlapping titles.
+        index = {"tmdb": history_index["tmdb"], "title": history_index["title"], "filename": {}}
+        if not names:
+            return index
+        prefixes = {}
+        for name in names:
+            node = prefixes
+            for char in name:
+                node = node.setdefault(char, {})
+            node[None] = name
+        for history in history_index["all"]:
+            media_type = cls.__history_media_type(history.TYPE)
+            if not media_type:
+                continue
+            group = "movie" if media_type == "movie" else "series"
+            stem = os.path.splitext(str(history.DEST_FILENAME or ""))[0].lower()
+            for name in cls.__matching_filename_stems(stem, prefixes):
+                index["filename"].setdefault((group, name), []).append(history)
+        return index
+
+    @staticmethod
+    def __matching_filename_stems(filename, prefixes):
+        matches = set()
+        for start in range(len(filename)):
+            node = prefixes
+            for position in range(start, len(filename)):
+                node = node.get(filename[position])
+                if node is None:
+                    break
+                if None in node:
+                    matches.add(node[None])
+        return matches
 
     @staticmethod
     def __history_media_type(history_type):

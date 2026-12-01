@@ -1,9 +1,10 @@
 import json
+import time
 import traceback
 from copy import deepcopy
+from dataclasses import dataclass
 
 import jsonpath
-from cacheout import LRUCache
 from app.utils.scheduled_executor import SharedScheduledExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from lxml import etree
@@ -22,6 +23,11 @@ from app.utils import RequestUtils, StringUtils, ExceptionUtils
 from app.utils.commons import singleton
 from app.utils.types import MediaType, SearchType
 from config import Config, SCHEDULER_JOB_DEFAULTS
+
+
+@dataclass
+class _LibraryMatchPoll:
+    confirmed: dict
 
 
 @singleton
@@ -48,8 +54,8 @@ class RssChecker(object):
         self.init_config()
 
     def init_config(self):
-        # 只复用本任务已确认在库的条目身份；重新加载订阅配置时一起失效。
-        self._library_matches = LRUCache(maxsize=256, ttl=24 * 3600)
+        # 每个任务只保留上次订阅源中已确认在库的条目；重载配置时整体失效。
+        self._library_matches = {}
         self.dbhelper = DbHelper()
         self.message = Message()
         self.searcher = Searcher()
@@ -175,14 +181,20 @@ class RssChecker(object):
         # 需要搜索的项目
         rss_search_torrents = []
         # 任务信息
+        library_matches = self._library_matches
         taskinfo = self.get_rsstask_info(taskid)
         if not taskinfo:
             return {"code": -1, "msg": "自定义 RSS 任务已不存在，未执行"}
+        # 手动检查可与定时轮询重叠。较早的轮询只更新自己的快照，不能覆盖新一轮。
+        previous = library_matches.get(taskinfo["id"])
+        poll = _LibraryMatchPoll(previous.confirmed if previous else {})
+        library_matches[taskinfo["id"]] = poll
         rss_result = self.__parse_userrss_result(taskinfo)
         # 解析失败与合法空订阅必须分开，避免任务中心误报成功。
         if rss_result is None:
             return {"code": -1, "msg": "自定义 RSS 获取或解析失败，请检查配置和日志"}
         if len(rss_result) == 0:
+            poll.confirmed = {}
             log.warn("【RssChecker】%s 未下载到数据" % taskinfo.get("name"))
             return {"code": 0, "msg": "自定义 RSS 检查完成，暂无条目"}
         else:
@@ -191,6 +203,7 @@ class RssChecker(object):
         failed_count = 0
         res_num = 0
         no_exists = {}
+        confirmed = {}
         for res in rss_result:
             try:
                 # 种子名
@@ -214,11 +227,14 @@ class RssChecker(object):
 
                 if taskinfo.get("uses") == "D":
                     if taskinfo.get("recognization") == "Y":
-                        key = (taskinfo["id"], meta_name, mediatype, enclosure)
-                        cached = self._library_matches.get(key)
-                        # 下载路径会修改媒体对象；每轮独立检查当前库存，删集后仍可补下。
-                        media_info = (deepcopy(cached) if cached is not None else
-                                      self.media.get_media_info(title=meta_name, mtype=mediatype))
+                        key = (meta_name, mediatype, enclosure)
+                        cached = confirmed.get(key) or poll.confirmed.get(key)
+                        if cached and cached[0] > time.monotonic():
+                            # 下载路径会修改媒体对象；识别缓存不替代本轮库存检查。
+                            media_info = deepcopy(cached[1])
+                        else:
+                            media_info = self.media.get_media_info(title=meta_name, mtype=mediatype)
+                            cached = None
                         if not media_info or not media_info.tmdb_info:
                             log.warn("【RssChecker】%s 未匹配到有效媒体信息，保留待重试" % title)
                             continue
@@ -226,16 +242,14 @@ class RssChecker(object):
                         exist_flag, no_exists, _ = self.downloader.check_exists_medias(meta_info=media_info,
                                                                                        no_exists=no_exists)
                         if exist_flag:
-                            if cached is None:
-                                self._library_matches.set(key, media_info)
+                            confirmed[key] = cached or (time.monotonic() + 24 * 3600, media_info)
                             if media_info.type == MediaType.MOVIE:
                                 log.info("【RssChecker】电影 %s 已存在" % media_info.get_title_string())
                             elif not no_exists.get(media_info.tmdb_id):
                                 log.info("【RssChecker】电视剧 %s %s 已存在" % (
                                     media_info.get_title_string(), media_info.get_season_episode_string()))
                             continue
-                        if cached is not None:
-                            self._library_matches.delete(key)
+                        confirmed.pop(key, None)
                         if exist_flag is None:
                             log.warn("【RssChecker】%s 媒体库状态未能确认，保留待重试" % title)
                             continue
@@ -312,6 +326,8 @@ class RssChecker(object):
                 ExceptionUtils.exception_traceback(e)
                 log.error("【RssChecker】处理RSS发生错误：%s - %s" % (str(e), traceback.format_exc()))
                 continue
+        # 整轮结束才替换旧集合，避免前面的缓存未命中逐出本轮尚未读取的条目。
+        poll.confirmed = confirmed
         # 同一 RSS 扫描中可能同时出现同一季集的多个发布版本。逐条检查
         # 媒体库只能发现已经落盘的文件，无法发现本轮尚未添加的下载，因
         # 此需要在真正添加前按 TMDB/季/集再做一次去重。

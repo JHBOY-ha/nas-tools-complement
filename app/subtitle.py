@@ -193,9 +193,10 @@ class Subtitle:
             media_base = os.path.splitext(os.path.basename(media_file))[0]
             suffix = os.path.basename(source_subtitle)[len(media_base):]
             # A generic ISO 639-2 prefix must not override an explicit zh-tw tag.
-            suffix = re.sub(r"(?i)^\.(?:chi|zho)\.(?=zh-)", ".", suffix)
-            language = self.__infer_subtitle_language(source_subtitle) or "zh-CN"
-            profile = self.__guess_subtitle_profile(suffix, default_language=language)
+            suffix = re.sub(r"(?i)\.(?:chi|zho)\.(?=zh-)", ".", suffix)
+            profile = self.__guess_subtitle_profile(suffix, default_language="")
+            if not profile["language"]:
+                profile["language"] = self.__infer_subtitle_language(source_subtitle) or "zh-CN"
             hashes = {ext: self.__file_sha256(path) for ext, path in components.items()}
             # Pair selection, publication and rollback share the subtitle repair
             # lock. A concurrent request must not reuse an index we may roll back.
@@ -1317,7 +1318,8 @@ class Subtitle:
                             media_file,
                             subtitle_profile,
                             sub_ext,
-                            server_type
+                            server_type,
+                            companion_exts=[".idx"] if sub_ext == ".sub" else None
                         )
                         if is_vobsub:
                             target_companion = os.path.splitext(target_subtitle)[0] + ".idx"

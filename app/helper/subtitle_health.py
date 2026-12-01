@@ -382,11 +382,19 @@ class SubtitleHealth:
                 return
         yielded = 0
         try:
-            entries = os.scandir(media_dir)
-        except OSError:
-            return
-        try:
-            with entries:
+            # A longer video name owns its tracks even if it occurs later in
+            # scandir. Retain only competing names, then stream the bounded
+            # subtitle selection; repair may rename or retire those files.
+            prefixes = tuple(media_base.casefold() + sep for sep in ".-_(")
+            siblings = []
+            with os.scandir(media_dir) as entries:
+                for index, entry in enumerate(entries):
+                    if index % 128 == 0 and cls.__cancel_requested(cancel_check):
+                        return
+                    stem, ext = os.path.splitext(entry.name)
+                    if ext.lower() in RMT_MEDIAEXT and stem.casefold().startswith(prefixes) and entry.is_file():
+                        siblings.append((stem.casefold(), entry.path))
+            with os.scandir(media_dir) as entries:
                 for entry in entries:
                     if cls.__cancel_requested(cancel_check):
                         return
@@ -394,6 +402,8 @@ class SubtitleHealth:
                     if os.path.splitext(file_name)[-1].lower() not in RMT_SUBEXT:
                         continue
                     if cls.__match_media_file(file_name, media_bases) != media_file:
+                        continue
+                    if siblings and cls.__match_media_file(file_name.casefold(), siblings):
                         continue
                     yield entry.path
                     yielded += 1

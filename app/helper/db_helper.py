@@ -3,6 +3,7 @@ import os.path
 import time
 import json
 import re
+import uuid
 from enum import Enum
 from sqlalchemy import and_, cast, func, or_, select, tuple_
 
@@ -271,6 +272,7 @@ class DbHelper:
                 DATE=timestr
             )
         )
+        self._mark_transfer_history_changed()
 
     @DbPersist(_db)
     def insert_extra_transfer_history(self, source, destination, media, category, mode):
@@ -354,14 +356,32 @@ class DbHelper:
             TRANSFERHISTORY.DATE.desc(), TRANSFERHISTORY.ID.desc()
         ).first()
 
-    def get_transfer_histories_with_dest(self):
+    _library_history_key = {"TYPE": "MediaLibrary", "KEY": "transfer_history_revision"}
+
+    def _mark_transfer_history_changed(self):
+        # 与历史变更同事务提交。外层转移回滚或其他进程写入时，各页仍可判断索引是否有效。
+        revision = uuid.uuid4().hex
+        if not self._db.query(SYSTEMDICT).filter_by(**self._library_history_key).update(
+                {"VALUE": revision}, synchronize_session=False):
+            self._db.insert(SYSTEMDICT(**self._library_history_key, VALUE=revision))
+
+    @property
+    def transfer_history_revision(self):
+        revision = self._db.query(SYSTEMDICT.VALUE).filter_by(**self._library_history_key).scalar()
+        return self._db.session.get_bind(), revision
+
+    def get_transfer_histories_with_dest(self, *, library_columns=False):
         """
         查询已有目标文件的识别转移记录
         """
-        return self._db.query(TRANSFERHISTORY).filter(TRANSFERHISTORY.DEST_PATH.isnot(None),
-                                                      TRANSFERHISTORY.DEST_FILENAME.isnot(None),
-                                                      TRANSFERHISTORY.DEST_PATH != '',
-                                                      TRANSFERHISTORY.DEST_FILENAME != '').order_by(
+        query = self._db.query(TRANSFERHISTORY)
+        if library_columns:
+            # The shared listing index stores immutable column rows, never Session-bound ORM objects.
+            query = query.with_entities(TRANSFERHISTORY.ID, TRANSFERHISTORY.TYPE, TRANSFERHISTORY.TMDBID,
+                                        TRANSFERHISTORY.TITLE, TRANSFERHISTORY.YEAR, TRANSFERHISTORY.CATEGORY,
+                                        TRANSFERHISTORY.DEST_PATH, TRANSFERHISTORY.DEST_FILENAME,
+                                        TRANSFERHISTORY.SEASON_EPISODE)
+        return query.filter(TRANSFERHISTORY.DEST_PATH != '', TRANSFERHISTORY.DEST_FILENAME != '').order_by(
             TRANSFERHISTORY.DATE.desc(), TRANSFERHISTORY.ID.desc()
         ).all()
 
@@ -443,7 +463,8 @@ class DbHelper:
         """
         根据logid删除记录
         """
-        self._db.query(TRANSFERHISTORY).filter(TRANSFERHISTORY.ID == int(logid)).delete()
+        if self._db.query(TRANSFERHISTORY).filter(TRANSFERHISTORY.ID == int(logid)).delete():
+            self._mark_transfer_history_changed()
 
     def get_transfer_unknown_paths(self, ):
         """

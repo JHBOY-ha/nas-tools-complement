@@ -379,6 +379,31 @@ class MediaFileSubtitlesTest(TestCase):
         self.assertEqual(self.expected_subtitle().read_text(), SRT)
         self.refresh.assert_called_once()
 
+    def test_chinesesubfinder_waits_for_the_vobsub_index_to_settle(self):
+        self.subtitle._server = "chinesesubfinder"
+        self.history.MODE = RmtMode.COPY.value
+        source, index = self.vobsub_files()
+        data, header = source.read_bytes(), index.read_bytes()
+        source.unlink()
+        index.unlink()
+        first_cue = header + b'\ntimestamp: 00:00:01:000, filepos: 0'
+        final_index = first_cue + b'\ntimestamp: 00:00:02:000, filepos: 800'
+        updates = iter([header, first_cue, final_index])
+
+        def completed_poll(_seconds):
+            if not source.exists():
+                source.write_bytes(data)
+            update = next(updates, None)
+            if update is not None:
+                index.write_bytes(update)
+
+        with patch.object(self.subtitle, "download_subtitle", return_value=(True, "任务已添加")), \
+                patch.object(self.module.time, "sleep", side_effect=completed_poll):
+            success, message = self.run_download()
+        self.assertTrue(success, message)
+        self.assertEqual(self.expected_subtitle().with_suffix('.idx').read_bytes(), final_index)
+        self.refresh.assert_called_once()
+
     def test_chinesesubfinder_timeout_does_not_pretend_job_ack_is_download_success(self):
         self.subtitle._server = "chinesesubfinder"
         self.service.WAIT_SECONDS = 0
@@ -410,11 +435,18 @@ class MediaFileSubtitlesTest(TestCase):
         self.refresh.assert_not_called()
 
     def test_traditional_language_and_forced_flag_survive_library_renaming(self):
-        self.source.with_suffix(".chi.zh-tw.forced.srt").write_text(SRT)
-        success, message = self.run_download()
-        self.assertTrue(success, message)
-        self.assertTrue(self.target.with_suffix(".chi.zh-tw.forced.srt").is_file())
-        self.assertFalse(self.expected_subtitle().exists())
+        for prefix in ("", ".YYeTs"):
+            with self.subTest(prefix=prefix):
+                track = self.source.with_suffix(prefix + ".chi.zh-tw.forced.srt")
+                track.write_text(SRT)
+                with patch.object(self.subtitle, "_Subtitle__infer_subtitle_language",
+                                  side_effect=AssertionError("track has an explicit language")):
+                    success, message = self.run_download()
+                self.assertTrue(success, message)
+                published = self.target.with_suffix(".chi.zh-tw.forced.srt")
+                self.assertEqual(list(self.library.glob("*.srt")), [published])
+                published.unlink()
+                track.unlink()
 
     def test_concurrent_sync_requests_publish_one_complete_subtitle(self):
         self.source_subtitle.write_text(SRT)

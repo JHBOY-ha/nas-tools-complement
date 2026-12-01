@@ -147,6 +147,29 @@ class EpisodeTransferGuardsTest(unittest.TestCase):
                 with self.assertRaises(DownloadNotReady):
                     downloader.check_monitored_files_complete([r'C:\downloads\Show.mkv'])
 
+    def test_monitor_classifies_watched_paths_once_across_manifest_entries(self):
+        from app.downloader import Downloader, DownloadNotReady
+        downloader = Downloader()
+        client = MagicMock()
+        client.get_replace_path.return_value = str(self.root)
+        client.get_torrents.return_value = ([dict(hash='test', save_path=str(self.root), progress=0.5)], False)
+        client.get_files.return_value = [dict(name=f'other-{i}.mkv') for i in range(100)]
+        watched = [self.root / f'watched-{i}.mkv' for i in range(19)]
+        for path in watched:
+            path.touch()
+        disc = self.root / 'Disc'
+        disc.mkdir()
+        watched.append(disc)
+        with patch.object(downloader, '_Downloader__get_client', return_value=client), \
+                patch('app.downloader.downloader.Config') as config, \
+                patch('app.downloader.downloader.os.path.isdir', wraps=os.path.isdir) as isdir:
+            config.return_value.get_config.side_effect = lambda key: {'qbhost': 'offline'} if key == 'qbittorrent' else {}
+            downloader.check_monitored_files_complete(watched)
+            self.assertLessEqual(isdir.call_count, len(watched))
+            client.get_files.return_value.append(dict(name='Disc/BDMV/STREAM/00001.m2ts'))
+            with self.assertRaises(DownloadNotReady):
+                downloader.check_monitored_files_complete(watched)
+
     def test_full_scan_scope_survives_pending_and_later_file_events(self):
         from app.downloader import Downloader, DownloadNotReady
         from app.sync import Sync

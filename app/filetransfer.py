@@ -241,12 +241,13 @@ class FileTransfer:
             log.error("【Rmt】%s" % retmsg)
         return retcode
 
-    def __transfer_subtitles(self, org_name, new_name, rmt_mode):
+    def __transfer_subtitles(self, org_name, new_name, rmt_mode, *, sub_tracks_only=False):
         """
         根据文件名转移对应字幕文件
         :param org_name: 原文件名
         :param new_name: 新文件名
         :param rmt_mode: RmtMode转移方式
+        :param sub_tracks_only: 旧版移动路径先完成 SUB 轨道，以便失败时从原视频重试
         """
         # 字幕正则式
         _zhcn_sub_re = r"([.\[(](((zh[-_])?(cn|ch[si]|sg|sc))|zho?" \
@@ -262,13 +263,33 @@ class FileTransfer:
         # 比对文件名并转移字幕
         dir_name = os.path.dirname(org_name)
         file_name = os.path.basename(org_name)
-        file_list = PathUtils.get_dir_level1_files(dir_name, RMT_SUBEXT)
+        from app.media.meta.vobsub_transfer import finish_move, move_receipt, transfer_sub
+        media_stem = os.path.splitext(new_name)[0]
+        receipt = move_receipt(org_name, new_name, rmt_mode)
+        if receipt:
+            with _transfer_lock(media_stem + '.vobsub'):
+                finish_move(receipt)
+        if sub_tracks_only:
+            # The pre-move check needs only SUB/IDX entries, even in a large season folder.
+            with os.scandir(dir_name or '.') as entries:
+                file_list = [entry.path for entry in entries
+                             if entry.name.lower().endswith(('.sub', '.idx')) and entry.is_file()]
+        else:
+            file_list = PathUtils.get_dir_level1_files(dir_name or '.', RMT_SUBEXT + ['.idx'])
+        indexes = {}
+        for path in file_list:
+            stem, ext = os.path.splitext(path)
+            if ext.lower() == '.idx':
+                indexes.setdefault(stem, []).append(path)
         if len(file_list) == 0:
             log.debug("【Rmt】%s 目录下没有找到字幕文件..." % dir_name)
         else:
             log.debug("【Rmt】字幕文件清单：" + str(file_list))
             metainfo = MetaInfo(title=file_name)
             for file_item in file_list:
+                sub_stem, file_ext = os.path.splitext(file_item)
+                if file_ext.lower() == '.idx':
+                    continue
                 sub_file_name = re.sub(_zhtw_sub_re,
                                        ".",
                                        re.sub(_zhcn_sub_re,
@@ -296,8 +317,7 @@ class FileTransfer:
                         new_file_type = ".zh-tw"
                     elif re.search(_eng_sub_re, file_item, re.I):
                         new_file_type = ".eng"
-                    # 通过对比字幕文件大小  尽量转移所有存在的字幕
-                    file_ext = os.path.splitext(file_item)[-1]
+                    # 同语种多条轨道沿用原有的重名编号。
                     new_sub_tag_dict = {
                         ".eng": ".英文",
                         ".chi.zh-cn": ".简体中文",
@@ -310,6 +330,25 @@ class FileTransfer:
                                                                    ),
                                                                    t) for t in range(6)
                     ]
+                    if file_ext.lower() == '.sub':
+                        companions = indexes.get(sub_stem, [])
+                        if len(companions) > 1:
+                            raise ValueError("SUB 对应多个 IDX，无法确认字幕索引：%s" % file_item)
+                        companion = companions[0] if companions else None
+                        if not companion and os.path.isfile(sub_stem + '.idx'):
+                            # Case-insensitive volumes may spell the stem differently in scandir.
+                            companion = sub_stem + '.idx'
+                        if not companion:
+                            from app.helper.subtitle_health import SubtitleHealth
+                            validation = SubtitleHealth.validate_subtitle(file_item)
+                            if not validation.get('valid'):
+                                raise ValueError("SUB 字幕无法独立解析：%s" % validation.get('message'))
+                        with get_transfer_gate().slot(), _transfer_lock(media_stem + '.vobsub'):
+                            ret = transfer_sub(file_item, companion, media_stem,
+                                               new_sub_tag_list, rmt_mode, self.__transfer_command, receipt)
+                        if ret != 0:
+                            return ret
+                        continue
                     for new_sub_tag in new_sub_tag_list:
                         new_file = os.path.splitext(new_name)[0] + new_sub_tag + file_ext
                         # 如果字幕文件不存在, 直接转移字幕, 并跳出循环
@@ -428,17 +467,21 @@ class FileTransfer:
                     return False
             for directory in directories:
                 os.makedirs(os.path.join(new_path, directory), exist_ok=True)
-            for source, target in targets.items():
-                if os.path.lexists(target):
-                    verify(source, target)
-                    # A crash after atomic publication can leave an owned staging
-                    # inode/receipt; let the publisher finish its cleanup on retry.
-                    if not has_pending_publication(source, target):
-                        continue
-                # Publish each file atomically, but retain ALL MOVE sources (including
-                # index.bdmv / VIDEO_TS.IFO) until the whole disc is verified.
-                publish_exclusive(source, target, rmt_mode, self.__transfer_command,
-                                  lambda: True, retain_source=True)
+            # A complete retry only needs the final byte comparison. Preserve
+            # the early conflict checks if any member, receipt or NFO needs work.
+            pending_by_target = {target: has_pending_publication(source, target)
+                                 for source, target in targets.items() if os.path.lexists(target)}
+            complete = len(pending_by_target) == len(targets) and not any(pending_by_target.values())
+            may_create_nfo = (movie_disc and self._scraper_flag
+                              and not os.path.isfile(os.path.join(new_path, 'movie.nfo')))
+            if not complete or may_create_nfo:
+                for source, target in targets.items():
+                    if target in pending_by_target:
+                        verify(source, target)
+                        if not pending_by_target[target]:
+                            continue
+                    publish_exclusive(source, target, rmt_mode, self.__transfer_command,
+                                      lambda: True, retain_source=True)
             if movie_disc and self._scraper_flag:
                 self.scraper.ensure_disc_movie_nfo(
                     media, (self._scraper_nfo or {}).get('movie') or {}, new_path)
@@ -598,6 +641,13 @@ class FileTransfer:
             finally:
                 if os.path.lexists(temporary):
                     os.remove(temporary)
+        # These legacy move commands consume the source video immediately. Keep
+        # its retry entry point available until its sidecars have been transferred.
+        if rmt_mode in (RmtMode.MOVE, RmtMode.RCLONE, RmtMode.MINIO):
+            retcode = self.__transfer_subtitles(org_name=file_item, new_name=new_file, rmt_mode=rmt_mode,
+                                                sub_tracks_only=True)
+            if retcode != 0:
+                return retcode
         if over_flag and old_file and os.path.isfile(old_file):
             log.info("【Rmt】正在删除已存在的文件：%s" % old_file)
             os.remove(old_file)
@@ -1332,6 +1382,10 @@ class FileTransfer:
                     return __finish_transfer(False, '源目录仍有未转移文件，已保留，请核对后重试')
             except OSError as error:
                 return __finish_transfer(False, str(error))
+        if failed_count and rmt_mode in (RmtMode.MOVE, RmtMode.RCLONE, RmtMode.MINIO):
+            # A skipped collision still leaves a source file. Downloaders also
+            # delete the payload when they receive a successful transfer result.
+            return __finish_transfer(False, error_message or "部分文件未转移，已保留源文件")
         return __finish_transfer(success_flag, error_message)
 
     def transfer_manually(self, s_path, t_path, mode):

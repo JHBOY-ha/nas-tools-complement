@@ -227,6 +227,7 @@ class Downloader:
     def check_monitored_files_complete(self, file_list):
         """Delay monitored files belonging to unfinished local torrent tasks."""
         wanted = {os.path.realpath(path) for path in file_list}
+        wanted_dirs = None
         for kind, section, host in ((DownloaderType.QB, 'qbittorrent', 'qbhost'),
                                     (DownloaderType.TR, 'transmission', 'trhost')):
             if not (Config().get_config(section) or {}).get(host):
@@ -262,13 +263,16 @@ class Downloader:
                 files = client.get_files(tid)
                 if not files:
                     raise DownloadNotReady('无法读取下载文件清单，稍后重试目录同步')
+                # Only directory targets can contain a member. Classify once
+                # per batch, after finding an overlapping unfinished torrent.
+                if wanted_dirs is None:
+                    wanted_dirs = [path for path in wanted if os.path.isdir(path)]
                 for item in files:
                     name = item.get('name') if kind == DownloaderType.QB else item.name
                     if not name:
                         continue
                     member = os.path.realpath(os.path.join(root, name))
-                    if any(member == path or (os.path.isdir(path) and PathUtils.is_path_in_path(path, member))
-                           for path in wanted):
+                    if member in wanted or any(PathUtils.is_path_in_path(path, member) for path in wanted_dirs):
                         raise DownloadNotReady('下载任务尚未完成，稍后重试目录同步')
 
     def download(self,
