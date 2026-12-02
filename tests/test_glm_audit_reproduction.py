@@ -629,11 +629,13 @@ class AuditSecurityRegressionTest(unittest.TestCase):
         self.assertTrue(tasks._records["test"]["message"])
 
     def test_userrss_outcome_reaches_task_center(self):
+        from app.rsschecker import _LibraryMatchPoll
         service = load_source("app/rsschecker.py", {"check_task_rss"},
-                              dict(self.ns, traceback=traceback), "RssChecker")()
+                              dict(self.ns, traceback=traceback, _LibraryMatchPoll=_LibraryMatchPoll), "RssChecker")()
+        service._library_matches = {}
         service.get_rsstask_info = MagicMock(return_value=None)
         self.assert_rss_action_status(service, False, "failed")
-        service.get_rsstask_info.return_value = {"name": "test"}
+        service.get_rsstask_info.return_value = {"id": 1, "name": "test"}
         service._RssChecker__parse_userrss_result = MagicMock(return_value=None)
         self.assert_rss_action_status(service, False, "failed")
         service._RssChecker__parse_userrss_result.return_value = []

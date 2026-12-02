@@ -3,6 +3,7 @@ import errno
 import json
 import hashlib
 from contextlib import contextmanager
+from stat import S_ISREG
 from threading import Lock
 
 from app.utils.types import RmtMode
@@ -78,8 +79,8 @@ def publish_extra(source, destination, mode, transfer, record):
     return publish_exclusive(source, destination, mode, transfer, record)
 
 
-def publish_exclusive(source, destination, mode, transfer, record, finalize=None):
-    """Shared protected publication for extras and evidence-bound episodes."""
+def publish_exclusive(source, destination, mode, transfer, record, finalize=None, *, retain_source=False):
+    """Publish a file; directory callers may defer MOVE cleanup until their batch commits."""
     if mode not in (RmtMode.LINK, RmtMode.COPY, RmtMode.MOVE, RmtMode.SOFTLINK):
         raise ValueError("受保护内容仅支持本地硬链接、软链接、复制或移动，远程模式无法保证排他发布")
     destination = os.path.abspath(destination)
@@ -90,7 +91,8 @@ def publish_exclusive(source, destination, mode, transfer, record, finalize=None
     # Reserve a future record slot before publication, without retaining the
     # SQLite writer lock while copying/hashing NAS files.
     with MainDb().reserve_write(), _lock_destination(destination):
-        return _publish_extra(source, destination, mode, transfer, record, finalize)
+        return _publish_extra(source, destination, mode, transfer, record, finalize,
+                              retain_source=retain_source)
 
 
 def _publication_pending(source, destination):
@@ -111,12 +113,27 @@ def has_pending_publication(source, destination):
     return os.path.lexists(pending) or os.path.lexists(pending + ".receipt")
 
 
-def _publish_extra(source, destination, mode, transfer, record, finalize=None):
+def _file_identity(stat):
+    # Keep the on-disk receipt format shared with interrupted publications.
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def _move_target_identity(path):
+    published = os.lstat(path)
+    if not S_ISREG(published.st_mode):
+        raise OSError("移动目标不是普通文件，保留源文件")
+    return _file_identity(published)
+
+
+def _publish_extra(source, destination, mode, transfer, record, finalize=None, *, retain_source=False):
     """The caller holds the destination lock until persistence and source cleanup."""
     stat, pending = _publication_pending(source, destination)
     receipt = pending + ".receipt"
-    source_identity = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    source_identity = _file_identity(stat)
+    remove_source = mode == RmtMode.MOVE and not retain_source and os.path.abspath(source) != destination
     if os.path.lexists(destination):
+        if remove_source:
+            target_identity = _move_target_identity(destination)
         same = os.path.samefile(source, destination)
         # A retained staging inode proves this exact source was published before a
         # database failure. Compare bytes for COPY/MOVE, never trust just the size.
@@ -128,7 +145,7 @@ def _publish_extra(source, destination, mode, transfer, record, finalize=None):
                 saved = json.load(handle)
             published = os.lstat(destination)
             retry = (saved.get("source") == source_identity
-                     and saved.get("target") == [published.st_dev, published.st_ino, published.st_size, published.st_mtime_ns]
+                     and saved.get("target") == _file_identity(published)
                      and _compare(source, destination))
         if not same and not retry:
             raise ValueError("Extras 目标已存在不同文件，保留源文件")
@@ -162,6 +179,10 @@ def _publish_extra(source, destination, mode, transfer, record, finalize=None):
                 if os.path.lexists(pending):
                     os.unlink(pending)
                 raise OSError("Extras 暂存失败")
+        # Both publication methods preserve the staging inode. Capture it before
+        # publishing, so the history callback cannot bless a replacement target.
+        if remove_source:
+            target_identity = _move_target_identity(pending)
         # link is an atomic, exclusive publish, including for copies on this volume.
         try:
             os.link(pending, destination, follow_symlinks=False)
@@ -172,13 +193,11 @@ def _publish_extra(source, destination, mode, transfer, record, finalize=None):
             # Persist before rename so a crash after publication can be safely retried.
             with open(receipt, "w", encoding="utf-8") as handle:
                 json.dump({"source": source_identity,
-                           "target": [staged.st_dev, staged.st_ino, staged.st_size, staged.st_mtime_ns]}, handle)
+                           "target": _file_identity(staged)}, handle)
                 handle.flush()
                 os.fsync(handle.fileno())
             rename_exclusive(pending, destination)
-    current = os.stat(source)
-    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
-            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns):
+    if _file_identity(os.stat(source)) != source_identity:
         raise OSError("Extras 源文件在转移期间变化，保留源文件")
     from app.db.main_db import MainDb
     # History and blacklist updates share one root transaction. Only its
@@ -192,7 +211,12 @@ def _publish_extra(source, destination, mode, transfer, record, finalize=None):
         result = finalize()
         if result != 0:
             return result
-    if mode == RmtMode.MOVE and os.path.abspath(source) != os.path.abspath(destination):
+    # A history commit or subtitle transfer can take long enough for a file
+    # to be replaced. Discs perform these checks in their own batch cleanup.
+    if remove_source:
+        if (_move_target_identity(destination) != target_identity
+                or _file_identity(os.stat(source)) != source_identity):
+            raise OSError("移动源文件或已发布目标在清理前发生变化，保留源文件")
         os.unlink(source)
     if os.path.lexists(pending):
         os.unlink(pending)

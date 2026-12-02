@@ -382,11 +382,19 @@ class SubtitleHealth:
                 return
         yielded = 0
         try:
-            entries = os.scandir(media_dir)
-        except OSError:
-            return
-        try:
-            with entries:
+            # A longer video name owns its tracks even if it occurs later in
+            # scandir. Retain only competing names, then stream the bounded
+            # subtitle selection; repair may rename or retire those files.
+            prefixes = tuple(media_base.casefold() + sep for sep in ".-_(")
+            siblings = []
+            with os.scandir(media_dir) as entries:
+                for index, entry in enumerate(entries):
+                    if index % 128 == 0 and cls.__cancel_requested(cancel_check):
+                        return
+                    stem, ext = os.path.splitext(entry.name)
+                    if ext.lower() in RMT_MEDIAEXT and stem.casefold().startswith(prefixes) and entry.is_file():
+                        siblings.append((stem.casefold(), entry.path))
+            with os.scandir(media_dir) as entries:
                 for entry in entries:
                     if cls.__cancel_requested(cancel_check):
                         return
@@ -394,6 +402,8 @@ class SubtitleHealth:
                     if os.path.splitext(file_name)[-1].lower() not in RMT_SUBEXT:
                         continue
                     if cls.__match_media_file(file_name, media_bases) != media_file:
+                        continue
+                    if siblings and cls.__match_media_file(file_name.casefold(), siblings):
                         continue
                     yield entry.path
                     yielded += 1
@@ -757,7 +767,7 @@ class SubtitleHealth:
             "issue_limit": max(int(issue_limit or 0), 0),
             "cancel_check": cancel_check,
             "progress_callback": progress_callback,
-            "last_progress_at": 0,
+            "last_progress": None,
             "cache_get": cache_get,
             "cache_put": cache_put,
             "heavy_operation": heavy_operation,
@@ -871,9 +881,13 @@ class SubtitleHealth:
         if not callback:
             return
         now = time.monotonic()
-        if not force and now - accumulator.get("last_progress_at", 0) < 0.5:
+        probing = accumulator["inspected"] > 0
+        last = accumulator["last_progress"]
+        # 与任务进度的 5 秒落库间隔一致，在申请写事务之前合并同阶段的路径变化。
+        # 首次进入探测阶段和扫描结束仍要及时通知。
+        if not force and last is not None and probing == last[1] and now - last[0] < 5:
             return
-        accumulator["last_progress_at"] = now
+        accumulator["last_progress"] = (now, probing)
         try:
             callback({
                 "directories": accumulator["directories"],

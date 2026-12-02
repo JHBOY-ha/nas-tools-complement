@@ -253,6 +253,24 @@ class SubtitleUploadTest(TestCase):
             self.assertEqual(len(data["processed"]), 1)
             self.assertEqual(data["processed"][0]["source"], first)
 
+    def test_repair_only_changes_the_selected_movie_when_editions_share_a_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            media = os.path.join(folder, "Movie.mkv")
+            sibling = os.path.join(folder, "Movie.Extended.mp4")
+            for path in (media, sibling):
+                open(path, "wb").close()
+            timing = "1\n00:00:01,000 --> 00:00:02,000\n"
+            own_track = os.path.join(folder, "Movie.srt")
+            sibling_track = os.path.join(folder, "Movie.Extended.srt")
+            for path, line in ((own_track, "普通版本"), (sibling_track, "加长版本")):
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write(timing + line)
+            success, message, result = Subtitle().repair_external_subtitles(media, "emby")
+            self.assertTrue(success, message)
+            self.assertEqual([item["source"] for item in result["processed"]], [own_track])
+            with open(sibling_track, encoding="utf-8") as stream:
+                self.assertEqual(stream.read(), timing + "加长版本")
+
     def test_repair_processes_vobsub_sub_and_idx_as_one_logical_item(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             movie = os.path.join(tmpdir, "Movie.mkv")
@@ -263,6 +281,9 @@ class SubtitleUploadTest(TestCase):
                 file_obj.write(b"\x00binary-vobsub-payload")
             with open(source_idx, "wb") as file_obj:
                 file_obj.write(b"VobSub index file, v7")
+            occupied_idx = os.path.join(tmpdir, "Movie.chi.zh-cn.idx")
+            with open(occupied_idx, "wb") as file_obj:
+                file_obj.write(b"another track")
 
             def normalize_pair(work_sub, **_kwargs):
                 self.assertTrue(os.path.isfile(os.path.splitext(work_sub)[0] + ".idx"))
@@ -284,13 +305,16 @@ class SubtitleUploadTest(TestCase):
                     policy={"vobsub_limit_mb": 200, "ffprobe_timeout_seconds": 10}
                 )
 
-            target_sub = os.path.join(tmpdir, "Movie.chi.zh-cn.sub")
-            target_idx = os.path.join(tmpdir, "Movie.chi.zh-cn.idx")
+            target_sub = os.path.join(tmpdir, "Movie.source-2.chi.zh-cn.sub")
+            target_idx = os.path.join(tmpdir, "Movie.source-2.chi.zh-cn.idx")
             self.assertTrue(success, msg)
             self.assertFalse(os.path.exists(source_sub))
             self.assertFalse(os.path.exists(source_idx))
             self.assertTrue(os.path.isfile(target_sub))
-            self.assertTrue(os.path.isfile(target_idx))
+            with open(target_idx, "rb") as file_obj:
+                self.assertEqual(file_obj.read(), b"VobSub index file, v7")
+            with open(occupied_idx, "rb") as file_obj:
+                self.assertEqual(file_obj.read(), b"another track")
             self.assertEqual(data["processed"][0]["target_companion"], target_idx)
 
     def test_repair_keeps_new_vobsub_pair_when_old_pair_restore_fails(self):
