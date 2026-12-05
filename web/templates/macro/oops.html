@@ -22,9 +22,10 @@
       <div class="empty-img"><img src="./static/img/posting_photo.svg" height="128" alt="">
       </div>
       <p class="empty-title">{{ title }}</p>
-      <p class="empty-subtitle text-muted">
+      <p class="empty-subtitle text-muted text-break">
         {{ text }}
       </p>
+      {% if caller is defined %}{{ caller() }}{% endif %}
     </div>
   </div>
 </div>

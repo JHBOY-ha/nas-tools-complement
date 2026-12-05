@@ -654,21 +654,17 @@ def index():
 @App.route('/search', methods=['POST', 'GET'])
 @login_required
 def search():
-    # 权限
-    if current_user.is_authenticated:
-        username = current_user.username
-        pris = User().get_user(username).get("pris")
-    else:
-        pris = ""
-    # 结果
     res = WebAction().get_search_result()
-    SearchResults = res.get("result")
-    Count = res.get("total")
+    indexer = Indexer()
     return render_template("search.html",
-                           UserPris=str(pris).split(","),
-                           Count=Count,
-                           Results=SearchResults,
-                           SiteDict=Indexer().get_indexer_hash_dict(),
+                           Count=res["total"],
+                           Results=res["result"],
+                           SearchQuery=res["query"],
+                           SearchMessage=res["search_message"],
+                           SiteDict=indexer.get_indexer_hash_dict(),
+                           CanConfigureIndexer=action_allowed(current_user, PAGE_ACTIONS["indexer"]),
+                           CanManageSites=(indexer.get_client_type() == IndexerType.BUILTIN
+                                           and action_allowed(current_user, PAGE_ACTIONS["sites"])),
                            UPCHAR=chr(8593))
 
 

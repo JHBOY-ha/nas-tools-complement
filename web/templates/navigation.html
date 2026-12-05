@@ -983,13 +983,13 @@
 <script type="text/javascript">
 
   //搜索
-  function media_search(tmdbid, title, type) {
+  function media_search(tmdbid, title, type, {showEmptyResults = false} = {}) {
     const param = {"tmdbid": tmdbid, "search_word": title, "media_type": type};
     show_refresh_process("正在搜索 " + title + " ...", "search");
     ajax_post("search", param, function (ret) {
       hide_refresh_process();
-      if (ret.code === 0) {
-        // Bind this tab to its search; later searches must not replace its resources.
+      // 页内搜索也打开零命中的会话，保留片名供修改。
+      if (ret.code === 0 || (showEmptyResults && ret.code === 1 && ret.search_id)) {
         navmenu('search?s=' + encodeURIComponent(title) + '&search_id=' + encodeURIComponent(ret.search_id || ''))
       } else {
         show_fail_modal(ret.msg);

@@ -11,7 +11,7 @@ from app.helper.search_sessions import SearchSessions, pack_media, unpack_media
 from app.downloader import Downloader
 from app.media.meta import MetaInfo
 from app.subscribe import Subscribe
-from app.utils.types import DownloaderType, MediaType, SearchType
+from app.utils.types import DownloaderType, IndexerType, MediaType, SearchType
 from app.utils.llm_client import LLMClient
 from app.utils.search_cancellation import search_cancellation, search_is_canceled
 from app.utils.workload import TaskQueueFull
@@ -1062,6 +1062,87 @@ class WebSearchIsolationTest(SearchSessionFixture):
             downloader.return_value.download.assert_called_once()
             self.assertEqual(downloader.return_value.download.call_args.args[0].tmdb_id, 438631)
             media.assert_not_called()
+
+
+class WebSearchPageTest(SearchSessionFixture):
+    def setUp(self):
+        super().setUp()
+        from flask_login import UserMixin
+        from app.helper import DbHelper
+        import web.main as main
+
+        self.client = main.App.test_client()
+        self.user = UserMixin()
+        self.user.id, self.user.username, self.user.pris = '1', 'alice', '资源搜索'
+        self.indexer = Mock()
+        self.indexer.get_client_type.return_value = IndexerType.BUILTIN
+        self.indexer.get_indexer_hash_dict.return_value = {'public': {'name': '公开站点'}}
+        for boundary in (patch.object(main.LoginManager, '_user_callback', return_value=self.user),
+                         patch.object(main, 'Indexer', return_value=self.indexer),
+                         patch.object(DbHelper, 'get_search_results', return_value=[]),
+                         patch('app.helper.search_sessions.SearchSessions', return_value=self.store)):
+            boundary.start()
+            self.addCleanup(boundary.stop)
+
+    def page(self, **query):
+        from bs4 import BeautifulSoup
+        with self.client.session_transaction() as session:
+            session['_user_id'] = self.user.id
+        response = self.client.post('/search', query_string=query)
+        self.assertEqual(response.status_code, 200)
+        return BeautifulSoup(response.data, 'html.parser')
+
+    def test_first_visit_and_owned_search_feedback(self):
+        import json
+        page = self.page()
+        self.assertIn('在 1 个站点中查找资源', page.get_text())
+        self.assertEqual(page.select_one('input[name=keyword]')['value'], '')
+        query = 'A & B <2025>'
+        with patch('web.backend.search_torrents.Searcher') as searcher:
+            searcher.return_value.media.get_media_info.return_value = None
+            searcher.return_value.search_medias.return_value = []
+            result = self.client.post('/do', data={
+                'cmd': 'search', 'data': json.dumps({'search_word': query})
+            }).get_json()
+        self.assertEqual(result['code'], 1)
+        page = self.page()
+        self.assertIn(result['msg'], page.get_text())
+        self.assertEqual(page.select_one('input[name=keyword]')['value'], query)
+        self.user.username = 'bob'
+        page = self.page(search_id=result['search_id'])
+        self.assertNotIn(query, page.get_text())
+        self.assertEqual(page.select_one('input[name=keyword]')['value'], '')
+
+    def test_setup_actions_follow_indexer_and_permissions(self):
+        self.indexer.get_indexer_hash_dict.return_value = {}
+        for uid, permissions, indexer_type, destinations in (
+                ('0', '', IndexerType.BUILTIN, ['?next=indexer', '?next=site']),
+                ('0', '', IndexerType.PROWLARR, ['?next=indexer']),
+                ('1', '资源搜索,站点管理', IndexerType.BUILTIN, ['?next=site']),
+                ('1', '资源搜索,站点管理', IndexerType.JACKETT, []),
+                ('1', '资源搜索,系统设置', IndexerType.BUILTIN, [])):
+            with self.subTest(uid=uid, permissions=permissions, indexer=indexer_type):
+                self.user.id, self.user.pris = uid, permissions
+                self.indexer.get_client_type.return_value = indexer_type
+                page = self.page()
+                self.assertIn('暂无可搜索的站点', page.get_text())
+                self.assertIsNone(page.select_one('form[role=search]'))
+                self.assertEqual([a['href'] for a in page.select('.empty a')], destinations)
+                if not destinations:
+                    self.assertIn('联系管理员', page.get_text())
+
+    def test_saved_resources_remain_visible_with_no_current_sites(self):
+        self.indexer.get_indexer_hash_dict.return_value = {}
+        search, _ = self.store.create('alice', 'alice', '沙丘', channel='web')
+        item = torrent()
+        item.upload_volume_factor = item.download_volume_factor = 1.0
+        with self.store.edit(search['id']) as record:
+            record.update(state='results', results={'0': pack_media(item)})
+        with patch('web.action.MediaServer') as server:
+            server.return_value.check_item_exists.return_value = False
+            page = self.page(search_id=search['id'])
+        self.assertIn('Dune.2021.1080p.WEB-DL', page.select_one('#media_cards').get_text())
+        self.assertNotIn('暂无可搜索的站点', page.get_text())
 
 
 class WebSearchReviewTest(SearchSessionFixture):

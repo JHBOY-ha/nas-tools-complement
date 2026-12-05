@@ -3992,6 +3992,8 @@ class WebAction:
         查询所有搜索结果
         """
         SearchResults = {}
+        search_query = ''
+        search_message = ''
         if has_request_context():
             from app.helper.search_sessions import SearchSessions, unpack_media
             sid = (data or {}).get('search_id') or request.args.get('search_id') or session.get('search_id')
@@ -4012,6 +4014,10 @@ class WebAction:
                     record = SearchSessions().owned(sid, owner, owner)
                     if record['channel'] == 'web':
                         ids = list(record['results'])
+                        # 片名和终态提示来自同一份已核验归属的快照，切换标签页后仍与结果对应。
+                        search_query = record['query']
+                        if record['state'] in ('failed', 'interrupted'):
+                            search_message = record['message']
                         res = self.dbhelper.make_search_results(
                             [unpack_media(record['results'][rid]) for rid in ids],
                             title=record['query'], ident_flag=record.get('ident_flag', True))
@@ -4202,7 +4208,8 @@ class WebAction:
             item["torrent_dict"] = sorted(item["torrent_dict"].items(),
                                           key=se_sort,
                                           reverse=True)
-        return {"code": 0, "total": total, "result": SearchResults}
+        return {"code": 0, "total": total, "result": SearchResults,
+                "query": search_query, "search_message": search_message}
 
     @staticmethod
     def search_media_infos(data):

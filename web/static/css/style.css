@@ -293,6 +293,11 @@ input[type="file"]::file-selector-button,
     opacity: 0;
 }
 
+.resource-search-form {
+    width: min(100%, 32rem);
+    min-height: 2.75rem;
+}
+
 /* ===== Media Library Cards ===== */
 
 .lit-library-section {

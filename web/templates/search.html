@@ -1,5 +1,14 @@
 {% import 'macro/svg.html' as SVG %}
 {% import 'macro/oops.html' as OOPS %}
+{% macro resource_search_form(spacing) %}
+  <form class="input-group resource-search-form {{ spacing }}" role="search" aria-label="资源搜索"
+        onsubmit="event.preventDefault(); media_search('', this.elements.keyword.value.trim(), '', {showEmptyResults: true})">
+    <input name="keyword" class="form-control fs-3" type="search" aria-label="电影或电视剧名称"
+           required pattern=".*\S.*" title="请输入电影或电视剧名称" placeholder="输入片名"
+           value="{{ SearchQuery }}">
+    <button type="submit" class="btn btn-primary">{{ SVG.search() }} 搜索资源</button>
+  </form>
+{% endmacro %}
 <div class="container-xl">
   <!-- Page title -->
   <div class="page-header d-print-none d-none d-md-block">
@@ -19,6 +28,7 @@
 {% if Count > 0 and Results|length > 0 %}
   <div class="page-body">
     <div class="container-xl">
+      {% if SiteDict %}{{ resource_search_form('mb-3') }}{% endif %}
       <div class="d-grid gap-3" id="media_cards">
         {% for Title, Item in Results.items() %}
           <div class="card bg-transparent border-0">
@@ -267,8 +277,31 @@
       </div>
     </div>
   </div>
+{% elif SiteDict %}
+  {% set scope = '在 ' ~ SiteDict|length ~ ' 个站点中查找资源。' %}
+  {% call OOPS.empty('搜索电影或电视剧', SearchMessage or scope) %}
+    {{ resource_search_form('empty-action') }}
+  {% endcall %}
 {% else %}
-{{ OOPS.empty('没有搜索结果', '输入想看的电影、电视剧名称，点击搜索试试看吧。') }}
+  {% if CanConfigureIndexer %}
+    {% set hint = '请检查索引器连接，并确认已启用可供搜索的站点。' %}
+  {% elif CanManageSites %}
+    {% set hint = '可以在站点维护中添加私有站点，或联系管理员检查索引器。' %}
+  {% else %}
+    {% set hint = '请联系管理员检查站点配置和索引器连接。' %}
+  {% endif %}
+  {% call OOPS.empty('暂无可搜索的站点', hint) %}
+    {% if CanConfigureIndexer or CanManageSites %}
+      <div class="empty-action d-flex flex-wrap justify-content-center gap-2">
+        {% if CanConfigureIndexer %}
+          <a class="btn btn-primary" href="?next=indexer" onclick="navmenu('indexer'); return false">{{ SVG.settings() }} 索引器设置</a>
+        {% endif %}
+        {% if CanManageSites %}
+          <a class="btn{% if not CanConfigureIndexer %} btn-primary{% endif %}" href="?next=site" onclick="navmenu('site'); return false">{{ SVG.server_2() }} 站点维护</a>
+        {% endif %}
+      </div>
+    {% endif %}
+  {% endcall %}
 {% endif %}
 <!-- 搜索结果过滤弹窗 -->
 {% for Title, Item in Results.items() %}
