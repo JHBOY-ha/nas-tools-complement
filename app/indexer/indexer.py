@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import threading
 import time
 from concurrent.futures import wait, FIRST_COMPLETED
@@ -18,6 +19,10 @@ from config import Config
 # 单次并行检索的整体时限。单个站点卡住不应拖垮整次检索；各站点请求自身仍有
 # 独立超时，这里的上限只是兜底。渲染类站点最坏约 55 秒，故取值高于它。
 SEARCH_TOTAL_TIMEOUT_SECONDS = 120
+
+
+class SiteSelectionError(ValueError):
+    """用户限定了来源，但本次无法安全地定位该站点。"""
 
 
 @singleton
@@ -58,32 +63,35 @@ class Indexer(object):
                 ExceptionUtils.exception_traceback(e)
         return None
 
-    def get_indexers(self):
+    def get_indexers(self, web=False):
         """
-        获取当前索引器的索引站点
+        web=True 包含站点维护中启用的网页来源，供 Web 和 Telegram 交互搜索共用。
         """
         if not self._client:
             return []
+        if web and self._client_type == IndexerType.BUILTIN:
+            return self._client.get_indexers(web=True)
         return self._client.get_indexers()
 
-    def get_indexer_dict(self):
+    def get_indexer_dict(self, web=False):
         """
         获取索引器字典
         """
-        return [
-            {
-                "id": index.id,
-                "name": index.name
-            } for index in self.get_indexers()
-        ]
+        result = []
+        for index in self.get_indexers(web=web):
+            option = {'id': index.id, 'name': index.name}
+            if web:
+                option['source_id'] = self._source_key(index)
+            result.append(option)
+        return result
 
     def get_indexer_hash_dict(self):
         """
-        获取索引器Hash字典
+        按来源 ID 返回网页展示信息，旧配置即使同名也不会覆盖。
         """
         IndexerDict = {}
-        for item in self.get_indexers() or []:
-            IndexerDict[StringUtils.md5_hash(item.name)] = {
+        for item in self.get_indexers(web=True) or []:
+            IndexerDict[self._source_key(item)] = {
                 "id": item.id,
                 "name": item.name,
                 "public": item.public,
@@ -91,11 +99,22 @@ class Indexer(object):
             }
         return IndexerDict
 
-    def get_indexer_names(self):
+    def get_indexer_names(self, web=False):
         """
         获取当前索引器的索引站点名称
         """
-        return [indexer.name for indexer in self.get_indexers()]
+        return [indexer.name for indexer in self.get_indexers(web=web)]
+
+    def _source_key(self, index):
+        # 网页站点删除后数据库可复用行号。绑定域名和索引器类型，改名不会改变身份。
+        identity = f'{self._client_type.name}:{index.id}'
+        if self._client_type == IndexerType.BUILTIN and index.parser == 'WebSource':
+            identity += ':' + StringUtils.get_url_domain(index.domain)
+        return hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+    def get_search_sources(self, web=True):
+        """交互偏好和按钮使用短 ID，界面与旧订阅协议继续使用站点名称。"""
+        return {self._source_key(index): index.name for index in self.get_indexers(web=web)}
 
     @staticmethod
     def get_builtin_indexers(check=True, public=True, indexer_id=None):
@@ -155,7 +174,26 @@ class Indexer(object):
         if cancel and cancel.is_set():
             return []
 
-        indexers = self.get_indexers()
+        # Telegram 仅交互会话能展示详情页；旧消息下载路径和订阅仍使用原有清单。
+        interactive = in_from in (SearchType.TG, SearchType.WEB) and search_context.get('include_web')
+        if (in_from == SearchType.WEB or interactive) and self._client_type == IndexerType.BUILTIN:
+            indexers = self.get_indexers(web=True)
+        else:
+            indexers = self.get_indexers()
+        if search_context.get('site_ids'):
+            requested = search_context['site_ids']
+            indexers = [index for index in indexers if self._source_key(index) in requested]
+            if len(indexers) != len(requested):
+                raise SiteSelectionError('所选站点已停用或移除，请重新选择站点')
+        elif in_from == SearchType.WEB and filter_args and filter_args.get('site'):
+            # 旧客户端只传名称，遇到重名来源时拒绝扩大查询范围。
+            names = filter_args['site']
+            if isinstance(names, str):
+                names = [names]
+                filter_args = dict(filter_args, site=names)
+            for name in names:
+                if sum(index.name == name for index in indexers) != 1:
+                    raise SiteSelectionError('所选站点不可用或重名，请重新选择站点')
         if not indexers:
             log.error(f"【{self._client_type.value}】没有有效的索引器配置！")
             return []
@@ -236,6 +274,10 @@ class Indexer(object):
                     continue
                 # 池内线程由 executor 复用，工作单元结束时归还数据库连接。
                 stats = {"name": getattr(index, 'name', str(index.id)), "state": "searching"}
+                if interactive:
+                    stats['source_id'] = self._source_key(index)
+                    if self._client_type == IndexerType.BUILTIN and index.parser == 'WebSource':
+                        stats['detail_only'] = True
                 report[str(index.id)] = stats
                 try:
                     task = executor.submit(with_db_session(self._search_index),
@@ -284,6 +326,9 @@ class Indexer(object):
                         result = []
                     if cancel and cancel.is_set():
                         break
+                    if interactive:
+                        for item in result:
+                            item.search_source_id = stats['source_id']
                     ret_array.extend(result)
                     if not observer:
                         self.progress.update(ptype='search', value=round(100 * (len(all_task) - len(pending)) / len(all_task)))

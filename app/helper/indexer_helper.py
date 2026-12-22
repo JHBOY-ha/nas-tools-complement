@@ -105,6 +105,8 @@ class IndexerConf(object):
         self.rule = rule
         # 是否公开站点
         self.public = public
+        # 站点维护中显式勾选的公开来源，仅对 Web 和 Telegram 交互搜索生效。
+        self.web_enabled = False
         # 是否使用代理
         self.proxy = proxy
         # 仅支持的特定语种

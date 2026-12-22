@@ -29,7 +29,7 @@ from app.filetransfer import FileTransfer
 from app.filter import Filter
 from app.helper import DbHelper, ProgressHelper, ThreadHelper, \
     MetaHelper, DisplayHelper, WordsHelper, CookieCloudHelper, OpenSubtitles
-from app.indexer import Indexer
+from app.indexer import Indexer, SiteSelectionError
 from app.media import Category, Media, Bangumi, DouBan
 from app.media.meta import MetaInfo, MetaBase
 from app.media.meta.special import download_block_reason
@@ -681,6 +681,9 @@ class WebAction:
                                                      filters=filters,
                                                      tmdbid=tmdbid,
                                                      media_type=media_type, search_id=record["id"])
+            except SiteSelectionError as error:
+                ProgressHelper().end('search')
+                ret, ret_msg = 1, str(error)
             except Exception:
                 # Failed searches must be terminal so normal TTL eviction can
                 # reclaim their slots, including failures before publication.
@@ -710,6 +713,8 @@ class WebAction:
                 if record['channel'] != 'web' or record['expires_at'] < time.time():
                     raise ValueError('搜索已过期，请重新搜索')
                 media = unpack_media(record['results'][rid])
+                if media.page_url and not media.enclosure:
+                    return {"retcode": -1, "retmsg": "该资源仅提供详情页，无法直接下载"}
             except (ValueError, KeyError) as error:
                 return {"retcode": -1, "retmsg": '搜索资源不存在或已过期'}
             with SearchSessions().edit(sid) as current:
@@ -1344,12 +1349,41 @@ class WebAction:
             return False
 
         tid = data.get('site_id')
-        name = data.get('site_name')
+        name = (data.get('site_name') or '').strip()
         site_pri = data.get('site_pri')
         rssurl = data.get('site_rssurl')
-        signurl = data.get('site_signurl')
+        signurl = (data.get('site_signurl') or '').strip()
         cookie = data.get('site_cookie')
         note = data.get('site_note')
+        if isinstance(note, dict) and 'web_search' in note:
+            from app.indexer.client._web_source import source_home, SourceError
+            address = signurl or rssurl
+            # 服务端按域名决定模式；网页检索使用首页，不改写 PT 的签到路径。
+            note['search_mode'] = Sites().search_mode(address)
+            note.pop('search_url', None)
+            if note['web_search']:
+                if note['search_mode'] == 'web' or not cookie:
+                    try:
+                        home = source_home(signurl)
+                    except SourceError as error:
+                        return {"code": 400, "msg": str(error)}
+                    if '://' not in signurl:
+                        signurl = 'https://' + signurl
+                    note['search_url'] = home
+                    note['search_mode'] = Sites().search_mode(home)
+                domain = StringUtils.get_url_domain(signurl or rssurl)
+                name = name or domain
+                for existing in Sites().get_sites():
+                    if str(existing['id']) == str(tid):
+                        continue
+                    if StringUtils.get_url_domain(existing.get('signurl') or existing.get('rssurl')) == domain:
+                        return {"code": 400, "msg": "该网址已添加，请编辑已有站点"}
+                    if existing['name'].casefold() == name.casefold():
+                        return {"code": 400, "msg": "站点名称重复"}
+                if Sites().conflicts_with_public_name(name, domain):
+                    return {"code": 400, "msg": "名称与内建公开站点重复，请换一个名称"}
+        if name == '全部站点':
+            return {"code": 400, "msg": "“全部站点”是保留选项，请换一个名称"}
         if isinstance(note, dict):
             note = json.dumps(note)
         rss_uses = data.get('site_include')
@@ -1405,6 +1439,9 @@ class WebAction:
         site_hr = False
         if tid:
             ret = Sites().get_sites(siteid=tid)
+            if ret and ret.get('web_search') is None:
+                address = ret.get('signurl') or ret.get('rssurl')
+                ret = dict(ret, legacy_search=bool(ret.get('cookie') and Sites().search_mode(address) == 'builtin'))
             if ret.get("rssurl"):
                 site_attr = Sites().get_grapsite_conf(ret.get("rssurl"))
                 if site_attr.get("FREE"):
@@ -3994,6 +4031,7 @@ class WebAction:
         SearchResults = {}
         search_query = ''
         search_message = ''
+        source_labels = {}
         if has_request_context():
             from app.helper.search_sessions import SearchSessions, unpack_media
             sid = (data or {}).get('search_id') or request.args.get('search_id') or session.get('search_id')
@@ -4016,13 +4054,18 @@ class WebAction:
                         ids = list(record['results'])
                         # 片名和终态提示来自同一份已核验归属的快照，切换标签页后仍与结果对应。
                         search_query = record['query']
+                        search_message = record.get('source_warning', '')
                         if record['state'] in ('failed', 'interrupted'):
                             search_message = record['message']
                         res = self.dbhelper.make_search_results(
                             [unpack_media(record['results'][rid]) for rid in ids],
                             title=record['query'], ident_flag=record.get('ident_flag', True))
+                        # 旧站点可能与内建来源同名。区分筛选标签，但向下载器传原始站点名称。
+                        for data in record['results'].values():
+                            source_labels.setdefault(data.get('site'), set()).add(data.get('search_source_id'))
                         for row, rid in zip(res, ids):
                             row.ID = sid + ':' + rid
+                            row.search_source_id = record['results'][rid].get('search_source_id')
                 except ValueError:
                     pass
         else:
@@ -4071,11 +4114,17 @@ class WebAction:
             SE_key = item.ES_STRING if item.ES_STRING and mtype != "MOV" else "MOV"
             media_type = {"MOV": "电影", "TV": "电视剧", "ANI": "动漫"}.get(mtype)
             # 种子信息
+            source_id = getattr(item, 'search_source_id', None)
+            site_label = item.SITE
+            if source_id and len(source_labels.get(site_label, ())) > 1:
+                site_label = f"{site_label} ({source_id[:8]})"
             torrent_item = {
                 "id": item.ID,
                 "seeders": item.SEEDERS,
                 "enclosure": item.ENCLOSURE,
                 "site": item.SITE,
+                "site_label": site_label,
+                "source_id": source_id,
                 "torrent_name": item.TORRENT_NAME,
                 "description": item.DESCRIPTION,
                 "pageurl": item.PAGEURL,
@@ -4143,8 +4192,8 @@ class WebAction:
                 torrent_filter = dict(result_item.get("filter"))
                 if free_item not in torrent_filter.get("free"):
                     torrent_filter["free"].append(free_item)
-                if item.SITE not in torrent_filter.get("site"):
-                    torrent_filter["site"].append(item.SITE)
+                if site_label not in torrent_filter.get("site"):
+                    torrent_filter["site"].append(site_label)
                 if video_encode \
                         and video_encode not in torrent_filter.get("video"):
                     torrent_filter["video"].append(video_encode)
@@ -4187,7 +4236,7 @@ class WebAction:
                         }
                     },
                     "filter": {
-                        "site": [item.SITE],
+                        "site": [site_label],
                         "free": [free_item],
                         "video": [video_encode] if video_encode else [],
                         "season": [filter_season] if filter_season else []
@@ -4502,6 +4551,22 @@ class WebAction:
         """
         测试站点连通性
         """
+        if "keyword" in data:
+            from app.indexer.client._web_source import SourceError, WebSource
+            site = Sites().get_sites(siteid=data.get("id")) if str(data.get("id", "")).isdigit() else {}
+            if not site or site.get("search_mode") != "web" or not site.get("web_search"):
+                return {"code": -1, "msg": "请先启用网页搜索来源"}
+            keyword = data["keyword"]
+            if not isinstance(keyword, str) or not 1 <= len(keyword.strip()) <= 120:
+                return {"code": -1, "msg": "请输入 1 至 120 个字符的片名"}
+            source = None
+            try:
+                source = WebSource(site['search_url'], site['proxy'], site['ua'])
+                results = source.search(keyword.strip(), {}, probe=True)
+            except SourceError as error:
+                return {"code": -1, "stage": source.stage if source else '连接', "msg": str(error)}
+            return {"code": 0, "count": len(results), "msg": '；'.join(source.warnings)}
+
         flag, msg, times = Sites().test_connection(data.get("id"))
         code = 0 if flag else -1
         return {"code": code, "msg": msg, "time": times}
@@ -4867,7 +4932,7 @@ class WebAction:
         """
         获取索引器
         """
-        return {"code": 0, "indexers": Indexer().get_indexer_dict()}
+        return {"code": 0, "indexers": Indexer().get_indexer_dict(web=bool((data or {}).get("web")))}
 
     @staticmethod
     def __get_download_dirs(data):

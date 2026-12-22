@@ -322,17 +322,18 @@ class TelegramSearchTest(SearchSessionFixture):
         self.store.preferences(1, value={'quality': '', 'max_gb': 0, 'sites': ['Default'], 'setting': 2})
         record, _ = self.store.create(1, 1, '沙丘 2021 Tracker 快速盘')
         with patch('web.backend.search_torrents.Sites') as sites, \
-                patch('web.backend.search_torrents.Indexer') as indexer, \
+                patch('web.backend.telegram_search.Indexer') as indexer, \
                 patch('web.backend.search_torrents.Downloader') as downloader, \
                 patch('web.backend.telegram_search.WebUtils.search_media_infos') as lookup:
             sites.return_value.get_sites.return_value = [{'name': 'Tracker'}]
-            indexer.return_value.get_indexer_names.return_value = ['Tracker']
+            indexer.return_value.get_search_sources.return_value = {'a' * 16: 'Tracker'}
             downloader.return_value.get_download_setting.return_value = {'7': {'name': '快速盘', 'id': 7}}
             lookup.return_value = [movie(), movie(year='1984', tmdbid=841)]
             self.service.identify(record['id'], 0)
             saved = self.store.get(record['id'])
             lookup.assert_called_once_with('沙丘 2021', page=1)
             self.assertEqual((saved['preferences']['sites'], saved['preferences']['setting']), (['Tracker'], 7))
+            self.assertEqual(saved['preferences']['site_ids'], ['a' * 16])
             self.assertEqual(saved['candidates'][0]['rss_sites'], ['Tracker'])
             self.assertEqual(self.store.preferences(1)['sites'], ['Default'])
             with self.store.edit(record['id']) as current:
@@ -341,7 +342,7 @@ class TelegramSearchTest(SearchSessionFixture):
             self.service.identify(record['id'], 0, page=2)
             lookup.assert_called_with('沙丘 2021', page=2)
             self.assertEqual(self.store.get(record['id'])['preferences']['sites'], ['New'])
-            indexer.return_value.get_indexer_names.assert_called_once()
+            indexer.return_value.get_search_sources.assert_called_once()
 
     def test_old_candidate_button_cannot_select_from_new_search(self):
         with self.store.edit(self.sid) as record:
@@ -368,6 +369,213 @@ class TelegramSearchTest(SearchSessionFixture):
         for row in buttons:
             for button in row:
                 self.assertLessEqual(len(button['callback_data'].encode()), 64)
+
+    def test_web_releases_keep_distinct_ids_and_never_offer_download(self):
+        items = [torrent(name, url=None, site='网页站') for name in ('沙丘.4K', '沙丘.2160p', '沙丘.1080p')]
+        for item, pix in zip(items, ('4K', '2160p', '1080p')):
+            item.page_url = 'https://example.org/movie/1'
+            item.resource_pix = pix
+        rid = self.ready(items)
+        with self.store.edit(self.sid) as record:
+            record['preferences']['quality'] = '2160p'
+            record['report'] = {'blocked': {'name': '另一站', 'state': 'failed', 'reason': '站点返回 HTTP 403'}}
+        record = self.store_type(self.directory.name).get(self.sid)
+        text, rows = render_search_message(record)
+        self.assertIn('有效资源 2 / 已收集 3', text)
+        self.assertIn('另一站：站点返回 HTTP 403', text)
+        self.assertNotIn('沙丘.1080p', text)
+        self.assertNotIn(':download:', str(rows))
+        self.service.action(self.sid, 0, 'detail', rid, 1, 1)
+        text, rows = render_search_message(self.store.get(self.sid))
+        self.assertIn('仅提供站点详情', text)
+        self.assertIn({'text': '站点详情', 'url': items[0].page_url}, [b for row in rows for b in row])
+        self.assertNotIn(':download:', str(rows))
+        with patch('web.backend.telegram_search.Downloader') as downloader:
+            self.service.action(self.sid, 0, 'download', rid, 1, 1)
+            self.service.action(self.sid, 0, 'source', (rid, 0), 1, 1)
+            self.helper.start_thread.assert_not_called()
+            self.assertEqual(self.service.download(self.sid, 0, rid), 'not_submitted')
+            downloader.assert_not_called()
+        self.assertEqual(self.store.get(self.sid)['downloads'], {})
+
+    def test_late_download_remains_available_after_full_web_page(self):
+        from copy import copy
+        self.ready()
+        with self.store.edit(self.sid) as record:
+            record.update(state='queued', results={})
+        web = torrent(url=None, site='网页站')
+        web.page_url = 'https://example.org/movie/1'
+        releases = []
+        for n in range(500):
+            release = copy(web)
+            release.org_string = f'沙丘.2160p.{n}'
+            releases.append(release)
+        pt = torrent(site='PT')
+
+        def search(*args, search_context, **kwargs):
+            search_context['on_progress'](releases, {})
+            self.service.action(self.sid, 0, 'detail', resource_key(releases[-1]), 1, 1)
+            search_context['on_progress']([pt], {})
+            search_context['results'] = releases + [pt]
+
+        with patch('web.backend.telegram_search.Downloader') as downloader, \
+                patch('web.backend.telegram_search.Searcher') as searcher, \
+                patch('web.backend.telegram_search.Config') as config, \
+                patch.object(self.service, 'download', return_value='accepted') as download:
+            config.return_value.get_config.return_value = {'search_auto': True}
+            downloader.return_value.check_exists_medias.return_value = (False, {}, [])
+            downloader.return_value.get_download_list.side_effect = lambda items: items
+            searcher.return_value.search_one_media.side_effect = search
+            self.service.search(self.sid, 0)
+        record = self.store.get(self.sid)
+        self.assertEqual(len(record['results']), 500)
+        self.assertIn(resource_key(pt), record['results'])
+        self.assertIn('有效资源 500', render_search_message(record)[0])
+        download.assert_called_once_with(self.sid, 0, resource_key(pt), automatic=True, no_exists={})
+
+    def test_subscription_never_widens_web_only_site_selection(self):
+        self.ready()
+        with self.store.edit(self.sid) as record:
+            record['preferences']['sites'] = ['网页站']
+        with patch('web.backend.telegram_search.Indexer') as indexer, \
+                patch('web.backend.telegram_search.Subscribe') as subscriptions:
+            indexer.return_value.get_indexer_names.return_value = ['PT']
+            self.service.subscribe(self.sid)
+            subscriptions.assert_not_called()
+            self.assertIn('不支持订阅搜索', self.store.get(self.sid)['message'])
+            with self.store.edit(self.sid) as record:
+                record['preferences']['sites'] = ['网页站', 'PT']
+            add = subscriptions.return_value.add_rss_subscribe
+            add.return_value = (0, '', None)
+            self.service.subscribe(self.sid)
+            self.assertEqual(add.call_args.kwargs['search_sites'], ['PT'])
+
+    def test_site_buttons_survive_reordering_and_ignore_reserved_display_text(self):
+        self.ready()
+        first, second = 'a' * 16, 'b' * 16
+        with patch('web.backend.telegram_search.Indexer') as indexer:
+            sources = indexer.return_value.get_search_sources
+            sources.return_value = {first: '全部站点', second: 'PT'}
+            self.service.action(self.sid, 0, 'sites', None, 1, 1)
+            _, rows = render_search_message(self.store.get(self.sid))
+            all_button, actual_site = rows[0][0], rows[1][0]
+            self.assertNotEqual(all_button['callback_data'], actual_site['callback_data'])
+            self.assertNotEqual(all_button['text'], actual_site['text'])
+            self.assertLessEqual(len(actual_site['callback_data'].encode()), 64)
+            sources.return_value = {second: 'PT', first: '已改名'}
+            self.service.action(self.sid, 0, 'sites', None, 1, 1)
+            for button, expected in ((actual_site, [first]), (all_button, [])):
+                self.service.callback({'id': button['text'], 'from': {'id': 1}, 'message': {'chat': {'id': 1}},
+                                       'data': button['callback_data']})
+                worker, args = self.helper.start_thread.call_args.args
+                worker(*args)
+                self.assertEqual(self.store.get(self.sid)['preferences']['site_ids'], expected)
+                if expected:
+                    self.assertEqual(self.store.get(self.sid)['preferences']['sites'], ['已改名'])
+
+    def test_preference_never_follows_another_source_with_same_name(self):
+        self.ready()
+        with self.store.edit(self.sid) as record:
+            record.update(state='queued', results={})
+            record['preferences'].update(sites=['同名'], site_ids=['1' * 16])
+        with patch('web.backend.telegram_search.Indexer') as indexer, \
+                patch('web.backend.telegram_search.Downloader') as downloader, \
+                patch('web.backend.telegram_search.Subscribe') as subscribe:
+            indexer.return_value.get_search_sources.return_value = {'2' * 16: '同名'}
+            self.service.search(self.sid, 0)
+            downloader.assert_not_called()
+            saved = self.store.get(self.sid)
+            self.assertEqual(saved['view'], 'preferences')
+            self.assertIn('停用', saved['message'])
+            self.service.subscribe(self.sid)
+            subscribe.assert_not_called()
+
+    def test_merged_result_uses_selected_id_for_details_and_submission(self):
+        item = torrent(site='同名')
+        item.search_source_id = '1' * 16
+        item.page_url = 'https://first.example.org/details'
+        rid = self.ready([item])
+        alternate = {'site': '同名', 'search_source_id': '2' * 16,
+                     'enclosure': item.enclosure + '&dn=second', 'page_url': 'https://second.example.org/details'}
+        with self.store.edit(self.sid) as record:
+            record['preferences'].update(sites=['同名'], site_ids=['2' * 16])
+            record['results'][rid]['sources'] = [
+                dict(site=item.site, search_source_id=item.search_source_id, enclosure=item.enclosure,
+                     page_url=item.page_url), alternate]
+        self.service.action(self.sid, 0, 'detail', rid, 1, 1)
+        _, rows = render_search_message(self.store.get(self.sid))
+        self.assertIn(alternate['page_url'], str(rows))
+        self.assertNotIn(item.page_url, str(rows))
+        self.assertNotIn(f':source:{rid}_0', str(rows))
+        with patch('web.backend.telegram_search.Downloader') as dl:
+            self.service.action(self.sid, 0, 'source', (rid, 0), 1, 1)
+            self.helper.start_thread.assert_not_called()
+            self.assertEqual(self.service.download(self.sid, 0, rid, source_index=0), 'not_submitted')
+            dl.assert_not_called()
+            dl.return_value.get_search_task_status.return_value = {}
+            dl.return_value.check_exists_medias.return_value = (False, {}, [])
+            dl.return_value.download.return_value = (True, '')
+            self.service.download(self.sid, 0, rid)
+            self.assertEqual(dl.return_value.download.call_args.args[0].enclosure, alternate['enclosure'])
+
+    def test_filtering_all_pt_results_preserves_no_result_subscription(self):
+        for include_web in (False, True):
+            with self.subTest(include_web=include_web):
+                self.ready()
+                with self.store.edit(self.sid) as record:
+                    record.update(state='queued', results={})
+                    record['preferences']['quality'] = '2160p'
+                items = [torrent(site='PT')]
+                if include_web:
+                    web = torrent(site='网页站', url=None)
+                    web.resource_pix = '2160p'
+                    items.append(web)
+
+                def search(*args, search_context, **kwargs):
+                    search_context['results'] = items
+                    search_context['on_progress'](items, {})
+
+                with patch('web.backend.telegram_search.Downloader') as downloader, \
+                        patch('web.backend.telegram_search.Searcher') as searcher, \
+                        patch('web.backend.telegram_search.Config') as config, \
+                        patch.object(self.service, 'subscribe') as subscribe:
+                    downloader.return_value.check_exists_medias.return_value = (False, {}, [])
+                    searcher.return_value.search_one_media.side_effect = search
+                    config.return_value.get_config.return_value = {'search_auto': True, 'search_no_result_rss': True}
+                    self.service.search(self.sid, 0)
+                    downloader.return_value.batch_download.assert_not_called()
+                    subscribe.assert_called_once_with(self.sid)
+
+    def test_first_readonly_alias_keeps_second_alias_for_pt_only(self):
+        selected = movie()
+        selected.tmdb_info['alternative_titles'] = {'titles': [
+            {'iso_3166_1': 'US', 'title': 'Dune Alpha'}, {'iso_3166_1': 'US', 'title': 'Dune Beta'}]}
+        with self.store.edit(self.sid) as record:
+            record.update(state='queued', view='results', selected=pack_media(selected))
+        report = {'pt': {'name': 'PT', 'state': 'empty'},
+                  'web': {'name': '网页站', 'state': 'done', 'detail_only': True}}
+
+        def initial(*args, search_context, **kwargs):
+            search_context.update(results=[], report=report)
+
+        def fallback(alias, filters, *args, search_context):
+            rows = [torrent(site='网页站', url=None)] if alias == 'Dune Alpha' else [torrent(site='PT')]
+            search_context['on_progress'](rows, report)
+            return rows
+
+        with patch('web.backend.telegram_search.Searcher') as searcher, \
+                patch('web.backend.telegram_search.Downloader') as downloader, \
+                patch('web.backend.telegram_search.Config') as config:
+            searcher.return_value.search_one_media.side_effect = initial
+            searcher.return_value.search_medias.side_effect = fallback
+            downloader.return_value.check_exists_medias.return_value = (False, {}, [])
+            config.return_value.get_config.return_value = {'search_auto': False}
+            self.service.search(self.sid, 0)
+            calls = searcher.return_value.search_medias.call_args_list
+            self.assertEqual([call.args[0] for call in calls], ['Dune Alpha', 'Dune Beta'])
+            self.assertEqual(calls[-1].args[1]['site'], ['PT'])
+        self.assertCountEqual([item['site'] for item in self.store.get(self.sid)['results'].values()],
+                              ['网页站', 'PT'])
 
     def test_expired_message_offers_new_search_and_never_downloads(self):
         rid = self.ready()
@@ -1090,7 +1298,8 @@ class WebSearchPageTest(SearchSessionFixture):
             session['_user_id'] = self.user.id
         response = self.client.post('/search', query_string=query)
         self.assertEqual(response.status_code, 200)
-        return BeautifulSoup(response.data, 'html.parser')
+        # 搜索页是没有 charset 声明的 HTML 片段，直接传字节会让解析器猜错中文编码。
+        return BeautifulSoup(response.get_data(as_text=True), 'html.parser')
 
     def test_first_visit_and_owned_search_feedback(self):
         import json

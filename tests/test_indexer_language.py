@@ -44,7 +44,7 @@ class IndexerLanguageTest(TestCase):
                                       pri=0, rule=None, parser=None)
                       for n, (name, language) in enumerate([
                           ("中文站", "zh"), ("英文站一", "en"), ("英文站二", "en")])]
-        self.indexer.get_indexers = lambda: self.sites
+        self.indexer.get_indexers = lambda web=False: self.sites
         self.media = SimpleNamespace(
             keyword=None, cn_name="沙丘", title="沙丘", en_name=None,
             original_title="Dune", original_language="en", tmdb_id=438631,
@@ -217,6 +217,27 @@ class IndexerLanguageTest(TestCase):
                 result = self.make_searcher().search_one_media(self.media, SearchType.TG, {})
                 self.assertEqual(result, (None, {}, 0, 0))
                 self.assert_fallback_queries()
+
+    def test_web_hit_keeps_downloadable_site_title_fallback(self):
+        web, pt = self.sites[:2]
+        self.sites = [web, pt]
+        web.parser = 'WebSource'
+        web.domain, web.proxy, web.ua = 'https://site.test/', False, None
+        pt.language = 'zh'
+        self.spider.side_effect = lambda **kw: ['PT'] if kw['keyword'] == 'Dune' else []
+        self.client.filter_search_results.side_effect = lambda **kw: [
+            SimpleNamespace(site=kw['indexer'].name, enclosure=None if name == 'detail' else 'magnet:test')
+            for name in kw['result_array']]
+        context = {'include_web': True, 'on_progress': Mock()}
+        with patch('app.indexer.client.builtin.WebSource') as source, patch('app.searcher.Config') as config:
+            config.return_value.get_config.return_value = {}
+            source.return_value.search.return_value = ['detail']
+            source.return_value.warnings = []
+            self.make_searcher().search_one_media(self.media, SearchType.TG, {}, search_only=True,
+                                                  search_context=context)
+        self.assertCountEqual([item.site for item in context['results']], [web.name, pt.name])
+        source.return_value.search.assert_called_once()
+        self.assertEqual([call.kwargs['keyword'] for call in self.spider.call_args_list], ['沙丘', 'Dune'])
 
     def test_new_logical_search_is_not_suppressed(self):
         self.spider.side_effect = None

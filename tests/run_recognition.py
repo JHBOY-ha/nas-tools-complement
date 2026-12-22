@@ -42,6 +42,7 @@ RECOGNITION_MODULES = (
     "tests.test_spider_response",
     # Chinese interactive searches must include English-only torrent sites.
     "tests.test_indexer_language",
+    "tests.test_web_sources",
     # Session ownership and Telegram callbacks share the real search pipeline.
     "tests.test_search_sessions",
     "tests.test_meta_llm_parser",

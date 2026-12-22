@@ -4,7 +4,7 @@ import re
 import log
 from app.downloader import Downloader
 from app.helper import DbHelper, ProgressHelper
-from app.indexer import Indexer
+from app.indexer import Indexer, SiteSelectionError
 from app.media import Media, DouBan
 from app.media.meta import MetaInfo
 from app.media.meta.special import download_block_reason
@@ -44,7 +44,7 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
     # 识别媒体
     media_info = None
     # WEB 的名称回退也必须复用同一搜索上下文，避免英文站重复请求。
-    search_context = {}
+    search_context = {'include_web': True}
     searcher = Searcher()
     if ident_flag:
 
@@ -139,6 +139,10 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
     # 整合高级查询条件
     if filters:
         filter_args.update(filters)
+        source_id = filter_args.pop('source_id', None)
+        if source_id:
+            search_context['site_ids'] = [source_id]
+            filter_args.pop('site', None)
     # 开始检索
     log.info("【Web】开始检索 %s ..." % content)
     media_list = searcher.search_medias(key_word=first_search_name,
@@ -167,9 +171,13 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
     # Authenticated web searches own immutable resource IDs just like Telegram;
     # legacy callers keep their existing database contract.
     dbhepler = DbHelper()
+    # 站点不可访问与零命中分开提示。成功站点的结果仍按原规则发布到本次会话。
+    warning = '；'.join(f"{site['name']}：{site['reason']}"
+                       for site in search_context.get('report', {}).values() if site.get('reason'))
     if search_id:
         from app.helper.search_sessions import SearchSessions, pack_media
         with SearchSessions().edit(search_id) as record:
+            record['source_warning'] = warning
             record.update(state='results', view='results', ident_flag=ident_flag,
                           selected=pack_media(media_info) if media_info else None)
             record['results'] = {str(index): pack_media(item) for index, item in enumerate(media_list[:500])}
@@ -179,7 +187,7 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
     search_process.end('search')
     if len(media_list) == 0:
         log.info("【Web】%s 未检索到任何资源" % content)
-        return 1, "%s 未检索到任何资源" % content
+        return 1, warning or "%s 未检索到任何资源" % content
     else:
         log.info("【Web】共检索到 %s 个有效资源" % len(media_list))
         # 插入数据库
@@ -190,14 +198,58 @@ def search_medias_for_web(content, ident_flag=True, filters=None, tmdbid=None, m
         return 0, ""
 
 
-def parse_message_search_options(query):
+def _interactive_sites(words, sources):
+    # 已停用的名称不能退回片名解析，否则年份后的站点词可能被丢掉，进而全站搜索。
+    aliases = {}
+    disabled = set()
+    for site in Sites().get_sites():
+        name = site['name']
+        aliases[name.casefold()] = name
+        domain = StringUtils.get_url_domain(site.get('signurl') or site.get('rssurl'))
+        if domain:
+            aliases[domain] = name
+        if site.get('web_search') is False:
+            disabled.add(name.casefold())
+            if domain:
+                disabled.add(domain)
+    active = {}
+    for name in sources.values():
+        active.setdefault(name.casefold(), []).append(name)
+    search_sites = []
+    selected = set()
+    for i, word in enumerate(words):
+        token = word.casefold().removeprefix('www.')
+        name = aliases.get(word.casefold(), aliases.get(token, word))
+        matches = active.get(name.casefold(), [])
+        specified = token in aliases or word.casefold() in aliases or (
+            i > 0 and re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,}', token))
+        if token in disabled or name.casefold() in disabled or (specified and not matches):
+            raise SiteSelectionError(f'站点 {word} 未启用或不可用，请启用后重试或重新发送片名')
+        if not matches:
+            continue
+        if len(matches) != 1:
+            raise SiteSelectionError(f'站点 {word} 重名，请先在站点维护中修改名称')
+        if matches[0] not in search_sites:
+            search_sites.append(matches[0])
+        selected.add(word)
+    return search_sites, selected
+
+
+def parse_message_search_options(query, *, include_web=False, sources=None):
     """从标题中移除独立的站点和下载设置词；同一站点可同时用于检索和订阅。"""
     words = query.split()
     rss_sites = [site["name"] for site in Sites().get_sites(rss=True) if site.get("name") in words]
-    search_sites = [name for name in Indexer().get_indexer_names() if name in words]
+    if include_web:
+        # 复用当前 Telegram 消息的来源快照，解析和保存偏好之间不会重复获取索引器。
+        if sources is None:
+            sources = Indexer().get_search_sources()
+        search_sites, site_words = _interactive_sites(words, sources)
+    else:
+        search_sites = [name for name in Indexer().get_indexer_names() if name in words]
+        site_words = set(search_sites)
     profiles = [profile for profile in Downloader().get_download_setting().values()
                 if profile.get("name") in words]
-    options = set(rss_sites + search_sites + [profile["name"] for profile in profiles])
+    options = site_words.union(rss_sites, (profile["name"] for profile in profiles))
     title = " ".join(word for word in words if word not in options)
     return title, rss_sites, search_sites, profiles[0]["id"] if profiles else None
 

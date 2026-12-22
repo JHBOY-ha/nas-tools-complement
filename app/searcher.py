@@ -18,6 +18,13 @@ def media_search_filters(media_info, sites):
             "site": sites, "seeders": True}
 
 
+def download_fallback_sites(results, context):
+    """仅网页命中时，继续在同轮已选的可下载站点尝试其他片名。"""
+    if not context.get('include_web') or not results or any(item.enclosure for item in results):
+        return []
+    return [site['name'] for site in context.get('report', {}).values() if not site.get('detail_only')]
+
+
 class Searcher:
     downloader = None
     media = None
@@ -138,17 +145,18 @@ class Searcher:
                                         match_media=media_info,
                                         in_from=in_from,
                                         search_context=search_context)
+        fallback = download_fallback_sites(media_list, search_context) if search_only else []
         # 使用名称重新搜索
         if not (search_context.get("cancel_event") and search_context["cancel_event"].is_set()) \
-                and len(media_list) == 0 \
+                and (not media_list or fallback) \
                 and second_search_name \
                 and second_search_name != first_search_name:
-            log.info("【Searcher】%s 未检索到资源,尝试通过 %s 重新检索 ..." % (first_search_name, second_search_name))
-            media_list = self.search_medias(key_word=second_search_name,
-                                            filter_args=filter_args,
-                                            match_media=media_info,
-                                            in_from=in_from,
-                                            search_context=search_context)
+            log.info("【Searcher】尝试通过 %s 重新检索 ..." % second_search_name)
+            media_list.extend(self.search_medias(key_word=second_search_name,
+                                                 filter_args=dict(filter_args, site=fallback) if fallback else filter_args,
+                                                 match_media=media_info,
+                                                 in_from=in_from,
+                                                 search_context=search_context))
 
         if search_only:
             # Interactive sessions own their snapshots and decide downloads only

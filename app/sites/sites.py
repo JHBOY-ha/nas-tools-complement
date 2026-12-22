@@ -14,7 +14,7 @@ from selenium.webdriver.support import expected_conditions as es
 from selenium.webdriver.support.wait import WebDriverWait
 
 import log
-from app.helper import ChromeHelper, SiteHelper, DbHelper
+from app.helper import ChromeHelper, SiteHelper, DbHelper, IndexerHelper
 from app.message import Message
 from app.sites.site_user_info_factory import SiteUserInfoFactory
 from app.conf import SiteConf
@@ -74,7 +74,7 @@ class Sites:
         for site in self._sites:
             # 站点属性
             site_note = self.__get_site_note_items(site.NOTE)
-            # 站点用途：Q签到、D订阅、S刷流
+            # Q 签到、D 订阅、S 刷流、T 统计。交互搜索单独保存，区分旧记录和显式停用。
             site_rssurl = site.RSSURL
             site_signurl = site.SIGNURL
             site_cookie = site.COOKIE
@@ -108,6 +108,12 @@ class Sites:
                 "brush_enable": brush_enable,
                 "statistic_enable": statistic_enable,
                 "uses": uses,
+                "web_search": site_note.get("web_search"),
+                # 搜索只访问首页。签到可能需要路径和查询参数，不能用首页替换 SIGNURL。
+                "search_url": site_note.get("search_url") or site_signurl,
+                # 兼容首次引入开关但没有记录模式的站点，Cookie 同步不改变检索方式。
+                "search_mode": site_note.get("search_mode") or (
+                    self.search_mode(site_signurl or site_rssurl) if site_note.get("web_search") else None),
                 "ua": site_note.get("ua"),
                 "parse": True if site_note.get("parse") == "Y" else False,
                 "unread_msg_notify": True if site_note.get("message") == "Y" else False,
@@ -347,6 +353,15 @@ class Sites:
         if not site_info:
             return False, "站点不存在", 0
         site_cookie = site_info.get("cookie")
+        if site_info.get("search_mode") == "web":
+            from app.indexer.client._web_source import SourceError, WebSource
+            start = time.monotonic()
+            try:
+                source = WebSource(site_info['search_url'], site_info['proxy'], site_info['ua'])
+                source.check_connection()
+            except SourceError as error:
+                return False, str(error), 0
+            return True, "连接成功", int((time.monotonic() - start) * 1000)
         if not site_cookie:
             return False, "未配置站点Cookie", 0
         ua = site_info.get("ua")
@@ -742,6 +757,22 @@ class Sites:
         # 随机休眼后再返回
         time.sleep(round(random.uniform(1, 5), 1))
         return ret_attr
+
+    @staticmethod
+    def search_mode(url):
+        """已支持的站点沿用内建规则，其他公开网页只读、不带 Cookie。"""
+        return "builtin" if IndexerHelper().get_indexer(url) else "web"
+
+    @staticmethod
+    def conflicts_with_public_name(name, domain):
+        # 内建公开站点不一定有 CONFIG_SITE 行。即使当前未勾选，也要防止之后启用时重名。
+        for host in SiteConf.PUBLIC_TORRENT_SITES:
+            if StringUtils.get_url_domain(host) == domain:
+                continue
+            indexer = IndexerHelper().get_indexer(host)
+            if indexer and indexer.name.casefold() == name.casefold():
+                return True
+        return False
 
     @staticmethod
     def is_public_site(url):

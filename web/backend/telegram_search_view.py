@@ -4,22 +4,51 @@ These functions consume session snapshots, with no persistence, transport or
 job scheduling. Automatic selection uses the same filtered results as the view.
 """
 import math
+import re
 import time
 from collections import Counter
 
+from app.conf import ModuleConf
 from app.helper.search_sessions import ACTIVE_SEARCH_STATES, unpack_media
 from app.utils import StringUtils
 
 PAGE_SIZE = 5
 
 
+def matches_site(item, preferences):
+    # 旧快照没有来源 ID，仅此时按名称兼容历史偏好。
+    if preferences.get('site_ids') and item.get('search_source_id'):
+        return item['search_source_id'] in preferences['site_ids']
+    return not preferences['sites'] or item.get('site') in preferences['sites']
+
+
+def selected_source(item, preferences, index=None):
+    """同一资源可能存在于多个来源。选定站点后，展示和提交都必须使用它的地址。"""
+    sources = item.get('sources', [])
+    if index is not None:
+        if 0 <= index < len(sources) and matches_site(sources[index], preferences):
+            return sources[index]
+        return None
+    if matches_site(item, preferences):
+        return item
+    return next((source for source in sources if matches_site(source, preferences)), None)
+
+
 def visible_results(record: dict) -> list[tuple[str, dict]]:
     prefs = record['preferences']
-    items = [(rid, data) for rid, data in record['results'].items()
-             if (not prefs['quality'] or prefs['quality'].lower() in str(data.get('resource_pix', '')).lower())
-             and (not prefs['max_gb'] or float(data.get('size') or 0) <= prefs['max_gb'] * 1024 ** 3)
-             and (not prefs['sites'] or data.get('site') in prefs['sites']
-                  or any(source['site'] in prefs['sites'] for source in data.get('sources', [])))]
+    # 共用高级搜索的分辨率表达式，2160p 偏好也匹配标为 4K 的网页资源。
+    quality = prefs['quality']
+    if quality == '2160p':
+        quality = ModuleConf.TORRENT_SEARCH_PARAMS['pix']['4k']
+    items = []
+    for rid, data in record['results'].items():
+        if quality and not re.search(quality, str(data.get('resource_pix') or ''), re.I):
+            continue
+        if prefs['max_gb'] and float(data.get('size') or 0) > prefs['max_gb'] * 1024 ** 3:
+            continue
+        source = selected_source(data, prefs)
+        if source:
+            items.append((rid, data if source is data else {**data, **source}))
     return sorted(items, key=lambda item: (int(item[1].get('res_order') or 0),
                   int(item[1].get('site_order') or 0), int(item[1].get('seeders') or 0)), reverse=True)
 
@@ -47,6 +76,9 @@ def render_search_message(record: dict) -> tuple[str, list[list[dict[str, str]]]
             rows.insert(0, [button('停止搜索', 'cancel')])
         return '\n'.join(lines), rows
     view = record['view']
+    # 搜索尚在进行时，当前详情可能被容量上限淘汰，或被新的站点偏好排除。
+    detail = record['results'].get(record.get('detail')) if view == 'detail' else None
+    detail_source = selected_source(detail, record['preferences']) if detail else None
     if view == 'preferences':
         prefs = record['preferences']
         lines += ['筛选仅作用于当前结果；扩大站点范围后请重新搜索。',
@@ -63,7 +95,12 @@ def render_search_message(record: dict) -> tuple[str, list[list[dict[str, str]]]
         page = min(record['page'], max(0, math.ceil(len(options) / PAGE_SIZE) - 1))
         for index in range(page * PAGE_SIZE, min(len(options), (page + 1) * PAGE_SIZE)):
             label = options[index] if view == 'sites' else options[index]['name']
-            rows.append([button(label[:50], 'site' if view == 'sites' else 'setting', str(index))])
+            argument = str(index)
+            if view == 'sites' and record.get('site_option_ids'):
+                argument = record['site_option_ids'][index]
+                if index and options.count(label) > 1:
+                    label = f"{label[:37]} ({argument[1:9]})"
+            rows.append([button(label[:50], 'site' if view == 'sites' else 'setting', argument)])
         rows.append([button('上一页', 'page', str(max(0, page - 1))), button('下一页', 'page', str(page + 1))])
         rows.append([button('返回筛选', 'preferences')])
     elif view == 'candidates':
@@ -79,15 +116,20 @@ def render_search_message(record: dict) -> tuple[str, list[list[dict[str, str]]]
             rows.append([button('查询更多候选', 'more')])
         if record['state'] == 'candidates':
             rows.append([button('搜索偏好', 'preferences')])
-    elif view == 'detail':
+    elif detail_source:
         rid = record['detail']
-        item = record['results'][rid]
+        item = {**detail, **detail_source}
         lines += [str(item.get('org_string', ''))[:700], str(item.get('description') or '')[:1000],
                   '音轨/字幕：请以发布说明为准，未确认信息不作推断']
-        rows = [[button('下载这个资源', 'download', rid), button('返回资源', 'results')]]
-        if len(item.get('sources', [])) > 1:
+        rows = [[button('返回资源', 'results')]]
+        if item.get('enclosure'):
+            rows[0].insert(0, button('下载这个资源', 'download', rid))
+        else:
+            lines.append(f"来源：{item.get('site') or ''} · 仅提供站点详情，无法直接下载")
+        if item.get('enclosure') and len(item.get('sources', [])) > 1:
             for index, source in enumerate(item['sources']):
-                rows.append([button(f"从 {source['site']} 下载", 'source', f'{rid}_{index}')])
+                if source.get('enclosure') and matches_site(source, record['preferences']):
+                    rows.append([button(f"从 {source['site']} 下载", 'source', f'{rid}_{index}')])
         url = item.get('page_url') or ''
         if url.startswith(('https://', 'http://')):
             rows.append([{'text': '站点详情', 'url': url}])
@@ -97,6 +139,9 @@ def render_search_message(record: dict) -> tuple[str, list[list[dict[str, str]]]
         if report:
             lines.append(f"站点：{completed}/{len(record['report'])} 已返回；超时 {report['timeout']}；失败 {report['failed']}；繁忙 {report['busy']}")
             lines.append(f"无结果 {report['empty']}；过滤后为空 {report['filtered']}；片名不支持 {report['unsupported']}")
+            warnings = [f"{site['name'][:40]}：{site['reason'][:100]}"
+                        for site in record['report'].values() if site.get('reason')]
+            lines.extend(warnings[:3])
         items = visible_results(record)
         page = min(record['page'], max(0, math.ceil(len(items) / PAGE_SIZE) - 1))
         lines.append(f'有效资源 {len(items)} / 已收集 {len(record["results"])}，第 {page + 1} 页')
@@ -108,6 +153,9 @@ def render_search_message(record: dict) -> tuple[str, list[list[dict[str, str]]]
             size = StringUtils.str_filesize(int(item.get('size') or 0))
             lines += [f"{index}. {str(item.get('org_string') or item.get('title'))[:150]}",
                       f"{size} · 做种 {item.get('seeders') or 0} · {item.get('site') or ''}"]
+            if not item.get('enclosure'):
+                rows.append([button(f'{index} 仅查看详情', 'detail', rid)])
+                continue
             operation = record['downloads'].get(rid)
             if operation:
                 lines.append(operation['message'])

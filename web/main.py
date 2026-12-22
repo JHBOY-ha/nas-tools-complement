@@ -759,6 +759,7 @@ def sites():
     CookieCloudCfg = SystemConfig().get_system_config('CookieCloud')
     CookieUserInfoCfg = SystemConfig().get_system_config('CookieUserInfo')
     return render_template("site/site.html",
+                           BuiltinSearch=Indexer().get_client_type() == IndexerType.BUILTIN,
                            Sites=CfgSites,
                            RuleGroups=RuleGroups,
                            DownloadSettings=DownloadSettings,

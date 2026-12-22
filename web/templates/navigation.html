@@ -1590,16 +1590,18 @@
 
 
   function refresh_site_options(obj_id, show_all=false) {
-    ajax_post("get_indexers", {check: true, basic: true}, function (ret) {
+    ajax_post("get_indexers", {web: true}, function (ret) {
       if (ret.code === 0) {
-        let site_options = '';
-        if (show_all) {
-          site_options += `<option value="">全部</option>`;
+        const select = $(`#${obj_id}`).empty();
+        if (show_all) select.append(new Option("全部", ""));
+        const names = ret.indexers.map(indexer => indexer.name);
+        for (const indexer of ret.indexers) {
+          const duplicate = names.indexOf(indexer.name) !== names.lastIndexOf(indexer.name);
+          const label = duplicate ? `${indexer.name} (${indexer.id})` : indexer.name;
+          const option = new Option(label, indexer.name);
+          if (indexer.source_id) option.dataset.sourceId = indexer.source_id;
+          select.append(option);
         }
-        for (let indexer of ret.indexers) {
-          site_options += `<option value="${indexer.name}">${indexer.name}</option>`;
-        }
-        $(`#${obj_id}`).empty().append(site_options);
       }
     });
   }
@@ -1747,7 +1749,8 @@
       keyword = keyword + " " + search_season;
     }
     const filters = {
-      "site": search_site,
+      "site": search_site ? [search_site] : [],
+      "source_id": $("#advanced_search_site option:selected").attr("data-source-id"),
       "restype": search_restype,
       "pix": search_pix,
       "sp_state": sp_state,

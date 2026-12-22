@@ -5,6 +5,7 @@ import time
 import log
 from app.helper import IndexerHelper, IndexerConf, ProgressHelper, ChromeHelper
 from app.indexer.client._base import _IIndexClient
+from app.indexer.client._web_source import SourceError, WebSource
 from app.indexer.client._rarbg import Rarbg
 from app.indexer.client._render_spider import RenderSpider
 from app.indexer.client._spider import TorrentSpider
@@ -43,72 +44,70 @@ class BuiltinIndexer(_IIndexClient):
         """
         return True
 
-    def get_indexers(self, check=True, public=True, indexer_id=None):
+    def get_indexers(self, check=True, public=True, indexer_id=None, web=False):
         ret_indexers = []
         # 选中站点配置
         indexer_sites = Config().get_config("pt").get("indexer_sites") or []
-        _indexer_domains = []
-        # 检查浏览器状态
+        domains = set()
         chrome_ok = ChromeHelper().get_status()
-        # 私有站点
-        for site in Sites().get_sites():
-            if not site.get("rssurl") and not site.get("signurl"):
-                continue
-            if not site.get("cookie"):
-                continue
+        public_sites = {StringUtils.get_url_domain(host): (host, attr)
+                        for host, attr in self.sites.get_public_sites()}
+        for site in self.sites.get_sites():
             url = site.get("signurl") or site.get("rssurl")
-            public_site = self.sites.get_public_sites(url=url)
-            if public_site:
-                if not public:
-                    continue
-                is_public = True
-                proxy = public_site.get("proxy")
-                language = public_site.get("language")
-                render = False if not chrome_ok else public_site.get("render")
-                parser = public_site.get("parser")
+            domain = StringUtils.get_url_domain(url)
+            if not domain or domain in domains:
+                continue
+            if web and site.get('web_search') is False:
+                # 禁用后也不能经下方全局公开站点清单重新加入。
+                domains.add(domain)
+                continue
+            enabled = web and public and site.get('web_search') is True
+            if site.get('search_mode') == 'web':
+                if enabled:
+                    ret_indexers.append(IndexerConf(
+                        datas={'id': f"web-{site['id']}", 'domain': site['search_url'], 'parser': 'WebSource'},
+                        name=site['name'], public=True, render=False, rule=site.get('rule'),
+                        proxy=site.get('proxy'), ua=site.get('ua'), pri=site.get('pri')))
+                    domains.add(domain)
+                continue
+            known_public = domain in public_sites
+            if known_public and not public:
+                continue
+            if not site.get('cookie') and not (enabled and known_public):
+                continue
+            # 公开来源使用内建解析器和规范地址，保留用户的名称、优先级和过滤规则。
+            if known_public:
+                url, attr = public_sites[domain]
             else:
-                is_public = False
-                proxy = site.get("proxy")
-                language = None
-                render = False if not chrome_ok else None
-                parser = None
-            indexer = IndexerHelper().get_indexer(url=url,
-                                                  cookie=site.get("cookie"),
-                                                  ua=site.get("ua"),
-                                                  name=site.get("name"),
-                                                  rule=site.get("rule"),
-                                                  pri=site.get('pri'),
-                                                  public=is_public,
-                                                  proxy=proxy,
-                                                  render=render,
-                                                  language=language,
-                                                  parser=parser)
-            if indexer:
+                attr = site
+            indexer = IndexerHelper().get_indexer(
+                url=url, cookie=site.get('cookie'), ua=site.get('ua'), name=site.get('name'),
+                rule=site.get('rule'), pri=site.get('pri'), public=known_public,
+                proxy=attr.get('proxy'), render=attr.get('render') if chrome_ok else False,
+                language=attr.get('language'), parser=attr.get('parser'))
+            if not indexer:
+                continue
+            if indexer_id and indexer.id == indexer_id:
+                return indexer
+            indexer.web_enabled = enabled and known_public
+            if check and indexer_sites and indexer.id not in indexer_sites and not indexer.web_enabled:
+                continue
+            domains.add(domain)
+            ret_indexers.append(indexer)
+        if public:
+            for domain, (host, attr) in public_sites.items():
+                if domain in domains:
+                    continue
+                indexer = IndexerHelper().get_indexer(url=host, public=True, proxy=attr.get("proxy"),
+                                                      render=attr.get("render"), language=attr.get("language"),
+                                                      parser=attr.get("parser"))
+                if not indexer:
+                    continue
                 if indexer_id and indexer.id == indexer_id:
                     return indexer
                 if check and indexer_sites and indexer.id not in indexer_sites:
                     continue
-                if indexer.domain not in _indexer_domains:
-                    _indexer_domains.append(indexer.domain)
-                    indexer.name = site.get("name")
-                    ret_indexers.append(indexer)
-        # 公开站点
-        if public:
-            for site, attr in self.sites.get_public_sites():
-                indexer = IndexerHelper().get_indexer(url=site,
-                                                      public=True,
-                                                      proxy=attr.get("proxy"),
-                                                      render=attr.get("render"),
-                                                      language=attr.get("language"),
-                                                      parser=attr.get("parser"))
-                if indexer:
-                    if indexer_id and indexer.id == indexer_id:
-                        return indexer
-                    if check and indexer_sites and indexer.id not in indexer_sites:
-                        continue
-                    if indexer.domain not in _indexer_domains:
-                        _indexer_domains.append(indexer.domain)
-                        ret_indexers.append(indexer)
+                ret_indexers.append(indexer)
         return ret_indexers
 
     def search(self, order_seq,
@@ -124,9 +123,14 @@ class BuiltinIndexer(_IIndexClient):
             return None
         if search_is_canceled():
             return []
-        # 不是配置的索引站点过滤掉
+        # 手动启用的公开来源仅用于 Web 和 Telegram，不能扩展后台订阅范围。
+        interactive = in_from in (SearchType.WEB, SearchType.TG)
         indexer_sites = Config().get_config("pt").get("indexer_sites") or []
-        if indexer_sites and indexer.id not in indexer_sites:
+        if indexer.parser == 'WebSource':
+            if not interactive:
+                return []
+        elif indexer_sites and indexer.id not in indexer_sites and not (
+                interactive and indexer.web_enabled):
             return []
         # fix 共用同一个dict时会导致某个站点的更新全局全效
         if filter_args is None:
@@ -154,7 +158,12 @@ class BuiltinIndexer(_IIndexClient):
             return []
         result_array = []
         try:
-            if indexer.parser == "Rarbg":
+            if indexer.parser == 'WebSource':
+                source = WebSource(indexer.domain, indexer.proxy, indexer.ua)
+                result_array = source.search(search_word, _filter_args)
+                if stats is not None and source.warnings:
+                    stats['reason'] = '；'.join(source.warnings)
+            elif indexer.parser == "Rarbg":
                 imdb_id = match_media.imdb_id if match_media else None
                 result_array = Rarbg().search(keyword=search_word, indexer=indexer, imdb_id=imdb_id)
             elif indexer.parser == "TNodeSpider":
@@ -167,6 +176,11 @@ class BuiltinIndexer(_IIndexClient):
                 result_array = self.__spider_search(keyword=search_word,
                                                     indexer=indexer,
                                                     mtype=match_media.type if match_media else None)
+        except SourceError as err:
+            if stats is not None:
+                stats.update(state='failed', reason=str(err))
+            log.warn(f"【{indexer.name}】{err}")
+            return []
         except Exception as err:
             if stats is not None:
                 stats["state"] = "failed"

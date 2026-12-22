@@ -53,6 +53,9 @@
               </a>
           </h3>
           <div class="card-actions btn-actions">
+            {% if Site.web_search and Site.search_mode == 'web' %}
+            <button type="button" class="btn btn-sm" onclick="show_site_search_test({{ Site.id }}, this)">测试搜索</button>
+            {% endif %}
             <a href="javascript:edit_site('{{ Site.id }}')" class="btn-action ms-1" title="编辑站点">
               {{ SVG.edit() }}
             </a>
@@ -91,6 +94,9 @@
           </dl>
           <div class="row">
             <div class="col">
+              {% if Site.web_search %}
+              <span class="badge bg-blue-lt mb-1 me-1">资源搜索{% if not BuiltinSearch %}（等待内建索引器）{% endif %}</span>
+              {% endif %}
               {% if Site.signin_enable and (Site.signurl or Site.rssurl) %}
               <span class="badge bg-blue-lt mb-1 me-1">签到</span>
               {% endif %}
@@ -136,36 +142,23 @@
       </div>
       <div class="modal-body">
         <div class="row">
-          <div class="col-lg-6">
+          <div class="col-12">
             <div class="mb-3">
-              <label class="form-label required">名称</label>
-              <input type="hidden" id="site_id" />
-              <input type="text" class="form-control" id="site_name" placeholder="自定义站点名称">
-            </div>
-          </div>
-          <div class="col-lg-6">
-            <div class="mb-3">
-              <label class="form-label">优先级 <span class="form-help" title="多个站点同时命中订阅时选择下载的优先级，数值越小优先级越高"
-                  data-bs-toggle="tooltip">?</span></label>
-              <select class="form-select" id="site_pri">
-              </select>
-            </div>
-          </div>
-        </div>
-        <div class="row">
-          <div class="col-lg-6">
-            <div class="mb-3">
-              <label class="form-label required">站点地址 <span class="form-help"
+              <label class="form-label required" for="site_signurl">站点地址 <span class="form-help"
                   title="站点访问地址，自动签到、站点数据统计、刷流、内置索引器等将使用，有独立签到页面的站点可以配置为签到页面以实现自动签到，否则可以配置为首页（配置为首页时可通过开启站点浏览器仿真来实现自动签到）"
                   data-bs-toggle="tooltip">?</span></label>
-              <input type="text" class="form-control" id="site_signurl" value="" placeholder="站点http地址">
+              <input type="text" class="form-control" id="site_signurl" value="" placeholder="https://www.example.com/">
             </div>
           </div>
-          <div class="col-lg-6">
+          <div class="col-12">
             <div class="mb-3">
-              <label class="form-label required">站点用途 <span class="form-help" title="设置站点使用场景，选中的场景才会使用该站点"
+              <label class="form-label">站点用途 <span class="form-help" title="设置站点使用场景，选中的场景才会使用该站点"
                   data-bs-toggle="tooltip">?</span></label>
               <div class="form-selectgroup">
+                <label class="form-selectgroup-item">
+                  <input type="checkbox" id="site_web_search" class="form-selectgroup-input" checked>
+                  <span class="form-selectgroup-label">资源搜索</span>
+                </label>
                 <label class="form-selectgroup-item">
                   <input type="checkbox" name="site_uses" value="Q" class="form-selectgroup-input" checked>
                   <span class="form-selectgroup-label">签到</span>
@@ -186,6 +179,32 @@
             </div>
           </div>
         </div>
+        <div class="form-hint mb-3" id="site_search_hint">
+          {% if BuiltinSearch %}
+          公开站点只需填写首页地址。网页和 Telegram 搜索共用已启用的站点。
+          {% else %}
+          当前使用外部索引器。切换到内建索引器后，新增来源才能参与网页和 Telegram 搜索。
+          {% endif %}
+        </div>
+        <div class="row">
+          <div class="col-lg-6">
+            <div class="mb-3">
+              <label class="form-label" for="site_name">名称</label>
+              <input type="hidden" id="site_id" />
+              <input type="text" class="form-control" id="site_name" placeholder="公开搜索站点可留空，默认使用域名">
+            </div>
+          </div>
+          <div class="col-lg-6">
+            <div class="mb-3">
+              <label class="form-label">优先级 <span class="form-help" title="多个站点同时命中订阅时选择下载的优先级，数值越小优先级越高"
+                  data-bs-toggle="tooltip">?</span></label>
+              <select class="form-select" id="site_pri">
+              </select>
+            </div>
+          </div>
+        </div>
+        <details id="site_advanced">
+          <summary class="text-primary mb-3">更多设置（Cookie、过滤规则、代理等）</summary>
         <div class="col-lg-12">
           <div class="mb-3">
             <label class="form-label">COOKIE <span class="form-help"
@@ -292,6 +311,8 @@
             </div>
           </div>
         </div>
+        </details>
+        <div class="text-danger" role="alert" id="site_save_error"></div>
       </div>
       <div class="modal-footer">
         <button id="site_close_btn" class="btn btn-link">
@@ -302,6 +323,26 @@
         </button>
       </div>
     </div>
+  </div>
+</div>
+<div class="modal modal-blur fade" id="modal-site-search" tabindex="-1" aria-labelledby="site_search_title">
+  <div class="modal-dialog modal-dialog-centered">
+    <form class="modal-content" id="site_search_test">
+      <div class="modal-header">
+        <h5 class="modal-title" id="site_search_title">测试搜索</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <label class="form-label" for="site_test_keyword">测试片名</label>
+        <input class="form-control" id="site_test_keyword" maxlength="120" required pattern=".*\S.*" placeholder="输入电影或电视剧名称">
+        <p class="form-hint">只查询这个站点，不下载资源，也不替换现有搜索结果。</p>
+        <div role="status" id="site_test_report" class="mt-3"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn me-auto" data-bs-dismiss="modal">关闭</button>
+        <button type="submit" class="btn btn-primary">开始测试</button>
+      </div>
+    </form>
   </div>
 </div>
 <div class="modal modal-blur fade" id="modal-sitetest" tabindex="-1" role="dialog" aria-hidden="true"
@@ -481,6 +522,26 @@
   </div>
 </div>
 <script type="text/javascript">
+  // 仅搜索的站点不需要 RSS 和登录参数，选择其他用途时恢复原表单。
+  function update_site_fields() {
+    const search = $("#site_web_search").prop("checked");
+    const onlySearch = search && !$("input[name=site_uses]:checked").length &&
+        !$("#site_cookie").val() && !$("#site_rssurl").val();
+    $("#site_search_hint").toggle(search);
+    if (!onlySearch) $("#site_advanced").prop("open", true);
+    $("#site_parse, #site_unread_msg_notify, #site_chrome, #site_subtitle, #site_download_setting")
+        .closest(".col-lg-4, .col-lg-2").toggle(!onlySearch);
+    $("#site_rssurl").closest(".row").toggle(!onlySearch);
+    $("#site_save_error").text("");
+    $("#modal-site .is-invalid").removeClass("is-invalid");
+  }
+  $("#site_web_search, input[name=site_uses]").on("change", update_site_fields);
+  $("#site_cookie").on("input", update_site_fields);
+  $("#site_signurl, #site_name").on("input", function () {
+    $(this).removeClass("is-invalid");
+    $("#site_save_error").text("");
+  });
+
   //打开新增站点框
   function show_site_modal() {
     $("#site_id").val('');
@@ -496,6 +557,11 @@
     $("#site_parse").val('Y');
     $("#site_subtitle").val('N');
     $("#site_unread_msg_notify").val('Y');
+    $("#site_advanced").prop("open", false);
+    $("#site_download_setting").val("");
+    $("#site_web_search").removeData("legacy").prop("checked", true);
+    select_SelectPart([], "site_uses");
+    update_site_fields();
     $("#site_close_btn").text("关闭");
     $("#modal-site-title").text("新增站点");
     $("#add_or_edit_site_btn").text("新增");
@@ -540,7 +606,14 @@
         } else {
           $("#site_unread_msg_notify").val("N");
         }
-        select_SelectPart(ret.site.uses, "site_uses")
+        select_SelectPart(ret.site.uses, "site_uses");
+        // 旧记录保留原索引器行为，不能因已有 Cookie 而自动启用通用网页搜索。
+        const search = $("#site_web_search").removeData("legacy");
+        if (ret.site.web_search == null) search.data("legacy", Boolean(ret.site.legacy_search));
+        search.prop("checked", ret.site.web_search ?? Boolean(ret.site.legacy_search));
+        $("#site_advanced").prop("open", false);
+        $("#site_download_setting").val(ret.site.download_setting || "");
+        update_site_fields();
         $("#modal-site-title").text("编辑站点");
         $("#add_or_edit_site_btn").text("修改");
         $("#modal-site").modal("show");
@@ -559,10 +632,12 @@
   //新增站点
   function add_or_edit_site() {
     //id
-    let site_id = $("#site_id").val();
+    const site_id = $("#site_id").val();
     //名称
-    let site_name = $("#site_name").val();
-    if (site_name == "") {
+    const webSearch = $("#site_web_search").prop("checked");
+    const publicSearch = webSearch && !$("#site_cookie").val().trim();
+    const site_name = $("#site_name").val().trim();
+    if (!site_name && !publicSearch) {
       $("#site_name").addClass("is-invalid");
       return;
     } else {
@@ -577,21 +652,23 @@
       return;
     }
     //签到URL
-    let site_signurl = $("#site_signurl").val();
-    if (!site_signurl || site_signurl.startsWith('http')) {
+    let site_signurl = $("#site_signurl").val().trim();
+    if (publicSearch && site_signurl && !site_signurl.includes("://")) site_signurl = "https://" + site_signurl;
+    if ((!site_signurl && !publicSearch) || /^https?:\/\//i.test(site_signurl)) {
       $("#site_signurl").removeClass("is-invalid");
     } else {
       $("#site_signurl").addClass("is-invalid");
       return;
     }
     //Cookie
-    let site_cookie = $("#site_cookie").val();
+    const site_cookie = $("#site_cookie").val().trim();
     //RSS URL
     let site_rssurl = $("#site_rssurl").val();
     if (site_rssurl) {
       if (site_rssurl.startsWith('http')) {
         $("#site_rssurl").removeClass("is-invalid");
       } else {
+        $("#site_advanced").prop("open", true);
         $("#site_rssurl").addClass("is-invalid");
         return;
       }
@@ -600,8 +677,10 @@
     let site_download_setting = $("#site_download_setting").val();
     let site_parse = $("#site_parse").val();
     let site_unread_msg_notify = $("#site_unread_msg_notify").val();
-    let site_uses = select_GetSelectedVAL("site_uses").join("");
+    const site_uses = select_GetSelectedVAL("site_uses").join("");
+    const onlySearch = publicSearch && !site_uses;
     if (site_uses.match(/[DS]/) && !site_rssurl) {
+      $("#site_advanced").prop("open", true);
       $("#site_rssurl").addClass("is-invalid");
       return;
     } else {
@@ -622,19 +701,25 @@
       "site_note": {
         "rule": site_rule,
         "download_setting": site_download_setting,
-        "parse": site_parse,
+        "web_search": webSearch,
+        "parse": onlySearch ? "N" : site_parse,
         "ua": ua,
         "chrome": chrome,
         "proxy": proxy,
-        "message": site_unread_msg_notify,
+        "message": onlySearch ? "N" : site_unread_msg_notify,
         "subtitle": subtitle
       }
     }
 
+    if ($("#site_web_search").data("legacy") === webSearch) delete data.site_note.web_search;
     $("#add_or_edit_site_btn").text("处理中...").attr("disabled", true);
     // 发送请求
     ajax_post("update_site", data, function (ret) {
-      $("#add_or_edit_site_btn").attr("disabled", false).text("新增");
+      $("#add_or_edit_site_btn").attr("disabled", false).text(site_id ? "修改" : "新增");
+      if (ret.code !== true && ret.code !== 0) {
+        $("#site_save_error").text(ret.msg || "保存站点失败，请重试").get(0).scrollIntoView({block: "nearest"});
+        return;
+      }
       $("#modal-site").modal("hide");
       //刷新页面
       window_history_refresh();
@@ -680,6 +765,48 @@
   function show_cookiecloud_modal() {
     $("#modal-cookiecloud").modal("show");
   }
+
+  function show_site_search_test(siteid, button) {
+    const form = $("#site_search_test");
+    form.removeData("request").data("site", siteid);
+    form.find("[type=submit]").prop("disabled", false);
+    $("#site_search_title").text("测试搜索 · " + $(button).closest(".card-header").find("strong").text());
+    $("#site_test_keyword").val("");
+    $("#site_test_report").empty();
+    $("#modal-site-search").modal("show");
+  }
+
+  $("#site_search_test").on("submit", function (event) {
+    event.preventDefault();
+    const form = $(this);
+    const button = form.find("[type=submit]");
+    const report = $("#site_test_report");
+    const params = {id: form.data("site"), keyword: $("#site_test_keyword").val().trim()};
+    // 关闭后可以测试其他站点，迟到的响应不能覆盖当前面板。
+    form.data("request", params);
+    button.prop("disabled", true);
+    report.text("正在访问站点并测试搜索…");
+    ajax_post("test_site", params, function (ret) {
+      if (form.data("request") !== params || form.data("site") !== params.id) return;
+      button.prop("disabled", false);
+      report.empty();
+      if (ret.code !== 0 && !ret.stage) {
+        report.text(ret.msg || "请求失败，请重试");
+        return;
+      }
+      const stages = ["连接", "搜索", "解析"];
+      const labels = ["首页访问", "关键词搜索", "资源解析"];
+      const failed = stages.indexOf(ret.stage);
+      labels.forEach((label, index) => {
+        let status = "通过";
+        if (failed === index) status = "失败";
+        else if (failed >= 0 && index > failed) status = "未测试";
+        else if (index === 2) status = ret.count ? "识别到 " + ret.count + " 条资源" : "无匹配结果，尚未验证";
+        $("<div>").text(label + " · " + status).appendTo(report);
+      });
+      if (ret.msg) $("<p>", {class: "text-muted mt-2 mb-0"}).text(ret.msg).appendTo(report);
+    }, true, false);
+  });
 
   //测试一个站点
   function test_one_site(siteid, callBack) {
@@ -892,6 +1019,7 @@
   $("#sitetest_btn").unbind("click").click(async function () {
     let btn_obj = $(this);
     let siteids = select_GetSelectedVAL("test_sites_item");
+    if (!siteids.length) return;
     let sitetest_count_totol = siteids.length;
     let sitetest_count_finished = 0;
     btn_obj.text("测试中...").attr("disabled", true);

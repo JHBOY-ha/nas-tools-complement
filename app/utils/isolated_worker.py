@@ -1,5 +1,6 @@
 """Standalone bounded-I/O worker: fixed operations, never application state."""
 import base64
+from contextlib import contextmanager
 import errno
 import hashlib
 import ipaddress
@@ -69,6 +70,45 @@ def _validate_sqlite_snapshot(connection):
             "SELECT 1 FROM SUBTITLE_PUBLICATION p JOIN SUBTITLE_TASK t ON t.ID=p.TASK_ID "
             "WHERE p.STATUS='published' AND t.STATUS NOT IN ('succeeded','partial') LIMIT 1").fetchone():
         raise ValueError('Published task does not have its matching terminal state')
+
+
+@contextmanager
+def _http_response(arguments):
+    import requests
+    from urllib.parse import urlsplit
+
+    options = dict(params=arguments.get('params'), json=arguments.get('json'),
+                   headers=arguments.get('headers'), proxies=arguments.get('proxies'),
+                   cookies=arguments.get('cookies'),
+                   timeout=tuple(arguments.get('request_timeout', [5, 20])),
+                   allow_redirects=arguments.get('allow_redirects', False), stream=True,
+                   verify=arguments.get('verify', True))
+    method = arguments.get('method', 'GET')
+    url = arguments['url']
+    pinned = arguments.get('resolved_ips')
+    if not pinned:
+        with requests.request(method, url, **options) as response:
+            yield response
+        return
+
+    # 此进程逐条串行处理 I/O。直连复用已校验的 DNS 结果，仍按原主机名校验 TLS；
+    # 不继承系统代理和 netrc。显式配置的代理由管理员信任并负责远端解析。
+    original = socket.getaddrinfo
+    target = urlsplit(url).hostname
+
+    def resolve(host, port, *args, **kwargs):
+        if host != target:
+            return original(host, port, *args, **kwargs)
+        return [entry for ip in pinned for entry in original(ip, port, *args, **kwargs)]
+
+    with requests.Session() as session:
+        session.trust_env = False
+        socket.getaddrinfo = resolve
+        try:
+            with session.request(method, url, data=arguments.get('data'), **options) as response:
+                yield response
+        finally:
+            socket.getaddrinfo = original
 
 
 def execute(operation, arguments):
@@ -338,7 +378,6 @@ def execute(operation, arguments):
             arguments['host'], arguments['port'], type=socket.SOCK_STREAM
         )]
     if operation == 'http':
-        import requests
         if os.environ.get('NASTOOL_OFFLINE_TESTS') == '1':
             # Child processes cannot inherit unittest's socket mocks. Permit
             # only numeric loopback test servers; all external targets fail.
@@ -349,15 +388,7 @@ def execute(operation, arguments):
                 allowed = False
             if not allowed:
                 raise OSError(errno.EACCES, 'External network disabled in tests')
-        with requests.request(
-            arguments.get('method', 'GET'), arguments['url'],
-            params=arguments.get('params'), json=arguments.get('json'),
-            headers=arguments.get('headers'), proxies=arguments.get('proxies'),
-            cookies=arguments.get('cookies'),
-            timeout=tuple(arguments.get('request_timeout', [5, 20])),
-            allow_redirects=arguments.get('allow_redirects', False), stream=True,
-            verify=arguments.get('verify', True)
-        ) as response:
+        with _http_response(arguments) as response:
             maximum = arguments.get('max_bytes', 20 * 1024 * 1024)
             declared = response.headers.get('Content-Length', '')
             if declared.isdigit() and int(declared) > maximum:

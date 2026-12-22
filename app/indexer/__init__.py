@@ -1,1 +1,1 @@
-from .indexer import Indexer
+from .indexer import Indexer, SiteSelectionError

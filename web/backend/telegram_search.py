@@ -13,10 +13,10 @@ import log
 from app.downloader import Downloader
 from app.helper import ThreadHelper
 from app.helper.search_sessions import ACTIVE_SEARCH_STATES, PENDING_DOWNLOAD_STATES, SearchSessions, pack_media, unpack_media
-from app.indexer import Indexer
+from app.indexer import Indexer, SiteSelectionError
 from app.media import Media
 from app.message import Message
-from app.searcher import Searcher, media_search_filters
+from app.searcher import Searcher, download_fallback_sites, media_search_filters
 from app.subscribe import Subscribe
 from app.utils.commons import singleton
 from app.utils.search_cancellation import SearchCancelled, search_cancellation
@@ -25,7 +25,7 @@ from app.utils.workload import TaskQueueFull
 from config import Config
 from web.backend.search_torrents import parse_message_search_options
 from web.backend.web_utils import WebUtils
-from web.backend.telegram_search_view import PAGE_SIZE, render_search_message, visible_results
+from web.backend.telegram_search_view import PAGE_SIZE, render_search_message, selected_source, visible_results
 
 
 def resource_key(media):
@@ -34,7 +34,11 @@ def resource_key(media):
     url = media.enclosure or ''
     hashes = parse_qs(urlparse(url).query).get('xt', []) if url.startswith('magnet:') else []
     identity = next((value.lower() for value in hashes if value.lower().startswith('urn:btih:')), url)
-    if url.startswith(('[', '#')):
+    if not url:
+        # 同一影片详情页可能列出几十个版本，空下载地址或页面地址都不能单独标识资源。
+        identity = repr(('detail', getattr(media, 'search_source_id', None) or media.site,
+                         media.page_url, media.org_string, media.size))
+    elif url.startswith(('[', '#')):
         # Extraction rules are shared by a site's releases, not torrent IDs.
         identity = repr((media.site, media.page_url, url, media.org_string if not media.page_url else None))
     return hashlib.sha256(identity.encode()).hexdigest()[:16]
@@ -52,7 +56,9 @@ def _parse_callback(data: object) -> tuple[str, int, str, SearchArgument]:
         epoch = int(version)
         if prefix != 'nts' or not re.fullmatch(r'[0-9a-f]{16}', sid) or epoch < 0:
             raise ValueError
-        if action in {'pick', 'page', 'site', 'setting'}:
+        if action == 'site' and (raw == 'all' or re.fullmatch(r'i[0-9a-f]{16}', raw)):
+            argument = raw
+        elif action in {'pick', 'page', 'site', 'setting'}:
             argument = int(raw)
             if argument < 0:
                 raise ValueError
@@ -175,6 +181,15 @@ class TelegramSearch:
                 cancel.set()
             with search_cancellation(cancel, disable_llm_retries=True):
                 yield cancel
+        except SiteSelectionError as error:
+            with self.store.edit(sid) as current:
+                if cancel.is_set() or current['epoch'] != epoch or current['state'] not in ACTIVE_SEARCH_STATES:
+                    return
+                if current['selected']:
+                    current.update(state='results', view='preferences', message=str(error))
+                else:
+                    current.update(state='failed', message=str(error))
+            self.publish(sid)
         finally:
             # Always signal before dropping the handle: site workers may still
             # be returning from I/O after a timeout or a publication exception.
@@ -195,7 +210,9 @@ class TelegramSearch:
         if 'lookup_query' in record:
             title, rss_sites = record['lookup_query'], record['rss_sites']
         else:
-            title, rss_sites, sites, setting = parse_message_search_options(record['query'])
+            sources = Indexer().get_search_sources()
+            title, rss_sites, sites, setting = parse_message_search_options(
+                record['query'], include_web=True, sources=sources)
             with self.store.edit(sid) as current:
                 if cancel.is_set() or current['epoch'] != epoch or current['state'] != 'identifying':
                     return
@@ -204,6 +221,7 @@ class TelegramSearch:
                 current.update(lookup_query=title, rss_sites=rss_sites)
                 if sites:
                     current['preferences']['sites'] = sites
+                    current['preferences']['site_ids'] = [key for key, name in sources.items() if name in sites]
                 if setting is not None:
                     current['preferences']['setting'] = setting
         candidates = WebUtils.search_media_infos(title, page=page) if title and not cancel.is_set() else []
@@ -323,8 +341,19 @@ class TelegramSearch:
                         prefs['max_gb'] = choices[(choices.index(prefs['max_gb']) + 1) % len(choices)]
                     elif action == 'site':
                         names = current.get('site_options', [])
-                        name = names[argument]
-                        prefs['sites'] = [] if name == '全部站点' else [name]
+                        keys = current.get('site_option_ids', [])
+                        if isinstance(argument, str):
+                            if argument not in keys:
+                                raise ValueError('站点列表已更新，请重新选择')
+                            index = keys.index(argument)
+                        else:
+                            # 旧消息的第 0 项才是“全部”，不根据站点显示名推断范围。
+                            if keys:
+                                raise ValueError('站点列表已更新，请使用最新按钮')
+                            index = argument
+                        name = names[index]
+                        prefs['sites'] = [name] if index else []
+                        prefs['site_ids'] = [keys[index][1:]] if keys and index else []
                     elif action == 'setting':
                         options = current.get('setting_options', [])
                         prefs['setting'] = options[argument]['id']
@@ -335,9 +364,11 @@ class TelegramSearch:
                     self.store.preferences(owner, value=self.store.get(sid)['preferences'])
             elif action in ('sites', 'settings'):
                 if action == 'sites':
-                    names = ['全部站点'] + Indexer().get_indexer_names()
+                    sources = Indexer().get_search_sources()
+                    names = ['全部站点', *sources.values()]
+                    keys = ['all', *('i' + key for key in sources)]
                     with self.store.edit(sid) as current:
-                        current.update(site_options=names, view='sites', page=0)
+                        current.update(site_options=names, site_option_ids=keys, view='sites', page=0)
                 else:
                     options = [{'id': None, 'name': '站点/系统默认'}] + [
                         {'id': key, 'name': value.get('name') or str(key)}
@@ -353,10 +384,14 @@ class TelegramSearch:
                 source_index = None
                 if action == 'source':
                     argument, source_index = argument
-                    if not 0 <= source_index < len(record['results'].get(argument, {}).get('sources', [])):
-                        raise ValueError('站点来源已失效')
                 if argument not in record['results'] or record['state'] in ('canceled', 'failed', 'interrupted'):
                     raise ValueError('请重新搜索后下载')
+                item = record['results'][argument]
+                source = selected_source(item, record['preferences'], source_index)
+                if not source:
+                    raise ValueError('站点来源已失效，请重新选择')
+                if not source.get('enclosure'):
+                    raise ValueError('该资源仅提供站点详情，无法直接下载')
                 self.enqueue(sid, self.download, sid, epoch, argument, source_index=source_index)
             elif action == 'status':
                 self.enqueue(sid, self.refresh_downloads, sid)
@@ -380,6 +415,20 @@ class TelegramSearch:
     def _search(self, sid, epoch, cancel):
         record = self.store.get(sid)
         media = unpack_media(record['selected'])
+        prefs = record['preferences']
+        site_ids = prefs.get('site_ids') or []
+        if prefs['sites']:
+            sources = Indexer().get_search_sources()
+            if not site_ids:
+                # 只存名称的旧偏好必须逐项唯一匹配，避免扩展到同名站点。
+                for name in prefs['sites']:
+                    matches = [key for key, value in sources.items() if value == name]
+                    if len(matches) != 1:
+                        raise SiteSelectionError(f'站点 {name} 不可用或重名，请重新选择站点')
+                    site_ids.append(matches[0])
+            if any(key not in sources for key in site_ids):
+                raise SiteSelectionError('偏好中的站点已停用或移除，请重新选择站点')
+            prefs.update(sites=[sources[key] for key in site_ids], site_ids=site_ids)
         if not media.tmdb_info or not str(media.tmdb_id).isdigit():
             # Douban puts a DB: subject ID in tmdb_id. Resolve the selected
             # title/year/type, retaining the candidate's requested season/episode.
@@ -397,6 +446,7 @@ class TelegramSearch:
             if cancel.is_set() or current['epoch'] != epoch or current['state'] != 'queued':
                 return
             current['selected'] = pack_media(media)
+            current['preferences'].update(sites=prefs['sites'], site_ids=site_ids)
             current.update(state='exists' if exists else 'searching',
                            message='媒体库中已有这部作品' if exists else '正在搜索资源…')
         self.publish(sid)
@@ -404,6 +454,7 @@ class TelegramSearch:
             return
         last_update = 0.0
         collected = {}
+        detail_ids = []
         def progress(results, report, flush=False):
             nonlocal last_update
             current = self.store.get(sid)
@@ -412,15 +463,22 @@ class TelegramSearch:
                 return
             for item in results:
                 rid = resource_key(item)
+                # 网页先返回大量只读条目时，为稍后到达的可下载结果留出空间。
+                if rid not in collected and len(collected) >= 500 and item.enclosure and detail_ids:
+                    del collected[detail_ids.pop()]
                 if rid not in collected and len(collected) < 500:
                     collected[rid] = pack_media(item)
                     collected[rid]['sources'] = []
-                if rid in collected:
+                    if not item.enclosure:
+                        detail_ids.append(rid)
+                if rid in collected and item.enclosure:
                     source = {key: getattr(item, key) for key in ('site', 'enclosure', 'page_url',
                               'site_order', 'seeders', 'upload_volume_factor', 'download_volume_factor')}
+                    source['search_source_id'] = getattr(item, 'search_source_id', None)
                     sources = collected[rid]['sources']
-                    if not any((value['site'], value['enclosure']) == (source['site'], source['enclosure'])
-                               for value in sources) and len(sources) < 10:
+                    key = (source['search_source_id'] or source['site'], source['enclosure'])
+                    if len(sources) < 10 and not any(
+                            (value['search_source_id'] or value['site'], value['enclosure']) == key for value in sources):
                         sources.append(source)
             # Persist and edit in batches, not once for every site completion.
             if not flush and time.monotonic() - last_update < 2:
@@ -433,14 +491,15 @@ class TelegramSearch:
                                message='正在搜索资源…')
             last_update = time.monotonic()
             self.publish(sid)
-        context = {'cancel_event': cancel, 'on_progress': progress}
+        context = {'cancel_event': cancel, 'on_progress': progress, 'include_web': True, 'site_ids': site_ids}
         searcher = Searcher()
         sites = record['preferences']['sites'] or media.search_sites
         searcher.search_one_media(media, SearchType.TG, no_exists, sites=sites,
                                   search_context=context, search_only=True)
-        # Use only provider-backed alternative names, only after no valid
-        # result, and retain the same dispatch context to avoid repeat calls.
-        if not context.get('results') and not cancel.is_set():
+        # Keep the same dispatch context so a web hit doesn't suppress PT
+        # fallback or repeat an already submitted query.
+        fallback_sites = download_fallback_sites(context.get('results'), context)
+        if (not context.get('results') or fallback_sites) and not cancel.is_set():
             aliases = (media.tmdb_info or {}).get('alternative_titles') or {}
             provider = searcher.media.movie if media.type == MediaType.MOVIE else searcher.media.tv
             if not aliases and provider:
@@ -458,13 +517,20 @@ class TelegramSearch:
                 if alias and value.get('iso_3166_1') in ('US', 'GB', 'CN') and alias.casefold() not in known:
                     known.add(alias.casefold())
                     names.append(alias)
+            alias_filters = media_search_filters(media, fallback_sites or sites)
             for alias in names[:2]:
                 if cancel.is_set():
                     break
-                found = searcher.search_medias(alias, media_search_filters(media, sites), media, SearchType.TG,
+                found = searcher.search_medias(alias, alias_filters, media, SearchType.TG,
                                               search_context=context)
-                if found or cancel.is_set():
+                if cancel.is_set():
                     break
+                if found:
+                    # 别名命中的网页已通过 progress 保留，其余别名仅需补查可下载站点。
+                    remaining_sites = download_fallback_sites(found, context)
+                    if not remaining_sites:
+                        break
+                    alias_filters = media_search_filters(media, remaining_sites)
         progress([], context.get('report', {}), flush=True)
         with self.store.edit(sid) as current:
             if cancel.is_set() or current['state'] != 'searching':
@@ -475,13 +541,19 @@ class TelegramSearch:
             return
         settings = Config().get_config('pt')
         results = self.store.get(sid)
-        incomplete = not results['results']
-        if settings.get('search_auto', True) and results['results']:
-            items = [unpack_media(value) for _, value in visible_results(results)]
+        # 只有网页来源时不启动下载或订阅。混合检索中，网页命中不代表 PT 已补齐。
+        has_download = any(item.get('enclosure') for item in results['results'].values())
+        download_sites = [site for site in results['report'].values() if not site.get('detail_only')]
+        if not has_download and not download_sites and (results['report'] or results['results']):
+            return
+        incomplete = not has_download
+        if settings.get('search_auto', True) and has_download:
+            # 在下载器按作品择优前排除详情页，防止高优先级网页条目挤掉可下载版本。
+            items = [unpack_media(value) for _, value in visible_results(results) if value.get('enclosure')]
             # batch_download removes accepted episode coverage from this same missing list.
             accepted = False
             pending = []
-            for item in downloader.get_download_list(items):
+            for item in downloader.get_download_list(items) if items else []:
                 if cancel.is_set():
                     return
                 outcome = self.download(sid, epoch, resource_key(item), automatic=True, no_exists=no_exists)
@@ -540,14 +612,13 @@ class TelegramSearch:
         record = self.store.get(sid)
         if record['epoch'] != epoch or record['state'] in ('canceled', 'failed', 'interrupted'):
             return
-        media = unpack_media(record['results'][rid])
-        sources = record['results'][rid].get('sources', [])
-        if source_index is not None:
-            media.__dict__.update(sources[source_index])
-        elif record['preferences']['sites'] and media.site not in record['preferences']['sites']:
-            source = next((value for value in sources if value['site'] in record['preferences']['sites']), None)
-            if source:
-                media.__dict__.update(source)
+        item = record['results'].get(rid)
+        if not item:
+            return 'not_submitted'
+        source = selected_source(item, record['preferences'], source_index)
+        if not source or not source.get('enclosure'):
+            return 'not_submitted'
+        media = unpack_media({**item, **source})
         setting = record['preferences']['setting'] or media.download_setting
         tag = 'nts-' + hashlib.sha256((record['owner'] + rid + str(setting)).encode()).hexdigest()[:24]
         operation = dict(tag=tag, state='submitting', message='正在提交下载', setting=setting,
@@ -639,16 +710,33 @@ class TelegramSearch:
             self.refresh_downloads(sid, background=True)
 
     def subscribe(self, sid):
+        record = self.store.get(sid)
+        media = unpack_media(record['selected'])
+        sites = record['preferences']['sites'] or media.search_sites
+        if sites:
+            # 订阅将空列表解释为“全部站点”，不能把仅选网页来源静默扩大为全站订阅。
+            ids = record['preferences'].get('site_ids')
+            if ids:
+                allowed = Indexer().get_search_sources(web=False)
+                sites = [allowed[key] for key in ids if key in allowed]
+            else:
+                allowed = set(Indexer().get_indexer_names())
+                sites = [site for site in sites if site in allowed]
+            if not sites:
+                with self.store.edit(sid) as current:
+                    if current['state'] == 'results':
+                        current['message'] = '所选来源不支持订阅搜索，请在筛选与偏好中切换站点'
+                self.publish(sid)
+                return
         with self.store.edit(sid) as record:
             if record.get('subscription') or record['state'] in ('canceled', 'failed', 'interrupted'):
                 return
             record['subscription'] = 'submitting'
-        media = unpack_media(record['selected'])
         try:
             code, message, _ = Subscribe().add_rss_subscribe(
                 mtype=media.type, name=media.title, year=media.year, season=media.begin_season,
                 mediaid=media.tmdb_id, state='R', rss_sites=media.rss_sites,
-                search_sites=record['preferences']['sites'] or media.search_sites,
+                search_sites=sites,
                 before_submit=lambda: self.check_submission(sid, record['epoch']))
         except SearchCancelled:
             with self.store.edit(sid) as current:

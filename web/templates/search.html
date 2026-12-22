@@ -1,12 +1,15 @@
 {% import 'macro/svg.html' as SVG %}
 {% import 'macro/oops.html' as OOPS %}
-{% macro resource_search_form(spacing) %}
-  <form class="input-group resource-search-form {{ spacing }}" role="search" aria-label="资源搜索"
+{% macro resource_search_form() %}
+  <form class="resource-search-form d-flex align-items-center rounded-pill shadow-sm mb-3" role="search" aria-label="资源搜索"
         onsubmit="event.preventDefault(); media_search('', this.elements.keyword.value.trim(), '', {showEmptyResults: true})">
-    <input name="keyword" class="form-control fs-3" type="search" aria-label="电影或电视剧名称"
-           required pattern=".*\S.*" title="请输入电影或电视剧名称" placeholder="输入片名"
+    {{ SVG.search('flex-shrink-0') }}
+    <input name="keyword" class="form-control border-0 shadow-none bg-transparent px-2 px-sm-3" type="search" aria-label="电影或电视剧名称"
+           required pattern=".*\S.*" title="请输入电影或电视剧名称" placeholder="输入片名或剧名"
            value="{{ SearchQuery }}">
-    <button type="submit" class="btn btn-primary">{{ SVG.search() }} 搜索资源</button>
+    <button type="button" class="btn btn-icon btn-ghost-secondary me-1" aria-label="清空搜索词"
+            onclick="const field = this.form.elements.keyword; field.value = ''; field.focus()">{{ SVG.x() }}</button>
+    <button type="submit" class="btn btn-primary text-nowrap px-2 px-sm-3">搜索资源</button>
   </form>
 {% endmacro %}
 <div class="container-xl">
@@ -28,7 +31,8 @@
 {% if Count > 0 and Results|length > 0 %}
   <div class="page-body">
     <div class="container-xl">
-      {% if SiteDict %}{{ resource_search_form('mb-3') }}{% endif %}
+      {% if SiteDict %}{{ resource_search_form() }}{% endif %}
+      {% if SearchMessage %}<p class="text-muted text-break" role="status">{{ SearchMessage }}</p>{% endif %}
       <div class="d-grid gap-3" id="media_cards">
         {% for Title, Item in Results.items() %}
           <div class="card bg-transparent border-0">
@@ -182,7 +186,7 @@
                             {% for unique_key, unique in group.group_torrents.items() %}
                               {% for torrent in unique.torrent_list %}
                                 <div class="list-group-item p-1 search_results_torrent"
-                                  data-site="{{ torrent.site }}"
+                                  data-site="{{ torrent.site_label }}"
                                   data-free="{{ torrent.uploadvalue|string + ' ' + torrent.downloadvalue|string }}"
                                   data-video="{{ torrent.video_encode }}"
                                   data-group="{{ group_key }}"
@@ -191,23 +195,25 @@
                                     <div class="col-auto">
                                       <a  href="{{ torrent.pageurl }}" target="_blank">
                                         <span class="avatar avatar-sm rounded siteicon-{{ torrent.site|hash }}" style="overflow: hidden;">
-                                        {% if SiteDict[torrent.site|hash] %}
-                                          {% if SiteDict[torrent.site|hash].public or not SiteDict[torrent.site|hash].builtin %}
-                                          {{ torrent.site|first }}
-                                          {% endif %}
-                                        {% else %}
+                                        {% set source = SiteDict.get(torrent.source_id) %}
+                                        {% if not source or source.public or not source.builtin %}
                                           {{ torrent.site|first }}
                                         {% endif %}
                                         </span>
                                       </a>
                                     </div>
                                     <div class="col">
-                                      <a href='javascript:show_download_modal("{{ torrent.id }}","【{{ torrent.site }}】{{ torrent.torrent_name }}","{{ torrent.site }}")'>{{ torrent.torrent_name }}</a>
+                                      {% if torrent.enclosure %}
+                                      <a href="#" onclick='show_download_modal({{ torrent.id|tojson }}, {{ ("【" ~ torrent.site ~ "】" ~ torrent.torrent_name)|tojson }}, {{ torrent.site|tojson }}); return false'>{{ torrent.torrent_name }}</a>
+                                      {% else %}
+                                      <a class="text-break" href="{{ torrent.pageurl }}" target="_blank" rel="noopener noreferrer">{{ torrent.torrent_name }}</a>
+                                      <span class="badge bg-blue-lt">查看详情</span>
+                                      {% endif %}
                                       <div class="text-muted">
                                         {{ torrent.description or '' }}
                                       </div>
                                       <div>
-                                        <span class="badge bg-black text-dark-fg mb-1">{{ torrent.site }}</span>
+                                        <span class="badge bg-black text-dark-fg mb-1">{{ torrent.site_label }}</span>
                                         {% if torrent.video_encode %}
                                         <span class="badge text-white bg-orange mb-1">{{ torrent.video_encode }}</span>
                                         {% endif %}
@@ -235,8 +241,9 @@
                                         {% endif %}
                                       </div>
                                     </div>
+                                    {% if torrent.enclosure %}
                                     <div class="col-auto ms-2 d-none d-md-inline-block">
-                                      <a href='javascript:show_download_modal("{{ torrent.id }}","【{{ torrent.site }}】{{ torrent.torrent_name }}","{{ torrent.site }}")' class="link-secondary" title="下载">
+                                      <a href="#" onclick='show_download_modal({{ torrent.id|tojson }}, {{ ("【" ~ torrent.site ~ "】" ~ torrent.torrent_name)|tojson }}, {{ torrent.site|tojson }}); return false' class="link-secondary" title="下载">
                                         {{ SVG.download() }}
                                       </a>
                                     </div>
@@ -257,6 +264,7 @@
                                         </div>
                                       </div>
                                     </div>
+                                    {% endif %}
                                   </div>
                                 </div>
                               {% endfor %}
@@ -278,15 +286,20 @@
     </div>
   </div>
 {% elif SiteDict %}
-  {% set scope = '在 ' ~ SiteDict|length ~ ' 个站点中查找资源。' %}
-  {% call OOPS.empty('搜索电影或电视剧', SearchMessage or scope) %}
-    {{ resource_search_form('empty-action') }}
-  {% endcall %}
+  <div class="page-body">
+    <div class="container-xl empty">
+      <div class="empty-img"><img src="./static/img/posting_photo.svg" height="128" alt=""></div>
+      {{ resource_search_form() }}
+      <p class="empty-subtitle resource-search-hint text-break">
+        {{ SearchMessage or '在 ' ~ SiteDict|length ~ ' 个站点中查找资源。' }}
+      </p>
+    </div>
+  </div>
 {% else %}
   {% if CanConfigureIndexer %}
     {% set hint = '请检查索引器连接，并确认已启用可供搜索的站点。' %}
   {% elif CanManageSites %}
-    {% set hint = '可以在站点维护中添加私有站点，或联系管理员检查索引器。' %}
+    {% set hint = '请在站点维护中添加站点并勾选「资源搜索」。' %}
   {% else %}
     {% set hint = '请联系管理员检查站点配置和索引器连接。' %}
   {% endif %}

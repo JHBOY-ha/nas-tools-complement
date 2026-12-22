@@ -294,8 +294,41 @@ input[type="file"]::file-selector-button,
 }
 
 .resource-search-form {
-    width: min(100%, 32rem);
+    width: min(100%, 42rem);
+    padding: .3125rem .3125rem .3125rem 1.125rem;
+    background: var(--tblr-bg-forms);
+    border: 1px solid var(--tblr-border-color);
+}
+
+.resource-search-form:focus-within {
+    outline: 2px solid var(--tblr-primary);
+    outline-offset: 2px;
+}
+
+.resource-search-form .form-control {
+    min-width: 0;
+    font-size: 1rem;
+}
+
+.resource-search-form > .icon,
+.resource-search-form .form-control::placeholder,
+.resource-search-hint {
+    color: var(--tblr-muted);
+}
+
+/* 用输入框的实际值控制清空按钮，兼顾搜索会话回填和手动输入。 */
+.resource-search-form input:placeholder-shown + .btn-icon {
+    display: none;
+}
+
+.resource-search-form .btn {
+    flex-shrink: 0;
     min-height: 2.75rem;
+}
+
+.resource-search-form .btn-icon {
+    --tblr-btn-color: var(--tblr-muted);
+    width: 2.75rem;
 }
 
 /* ===== Media Library Cards ===== */
