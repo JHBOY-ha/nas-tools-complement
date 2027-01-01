@@ -104,6 +104,9 @@ class LLMMetaParser(object):
             self._parse_cache = {}
         self._client = None
 
+    def is_enabled(self):
+        return self._enabled
+
     def get_status(self, config=None):
         """
         测试连通性（用于设置页测试按钮）。传入 config 时仅使用表单中的临时配置，

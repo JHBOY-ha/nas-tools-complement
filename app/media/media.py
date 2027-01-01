@@ -2283,6 +2283,94 @@ class Media:
                 mtype_hint=mtype_hint, queried=queried)
         return file_media_info or {}
 
+    def _recognize_guarded(self, prepared, settings, *, subtitle=None, hint=None,
+                           chinese=True, append=None, path=None, context=None, use_llm=True):
+        """Rules first, optional language model second. No mutable identity cache here."""
+        from app.media.meta import release_guard as guard
+
+        original = prepared["original"]
+        text = guard.clean_title(prepared["title"])
+        context = context or {}
+
+        def reject(reason):
+            log.warn("【Meta】自动识别需复核：%s" % reason)
+            retained = MetaBase(original, subtitle, bool(path))
+            retained.skip_reason = reason
+            retained.note["recognition_path"] = "unconfirmed"
+            return retained
+
+        def parse(use_llm):
+            return MetaInfo(original, subtitle=subtitle, mtype=hint, use_llm=use_llm,
+                            _prepared=prepared)
+
+        def verified(meta, info, via, rule=None):
+            if meta.skip_reason:
+                raise guard.Unconfirmed(meta.skip_reason)
+            if not rule:
+                guard.prepare_ordinary(meta, info, text, bool(path))
+                guard.check_numbers(text, meta, bool(path))
+                if not guard.title_supported(text, [meta.cn_name, meta.en_name], self.__candidate_all_names(info)):
+                    raise guard.Unconfirmed("原始发布名与候选作品缺少独立名称证据")
+            guard.validate(meta, info, self.get_tmdb_tv_season_detail, hint=hint, context=context,
+                           rule=rule, is_file=bool(path), text=text)
+            # Seal the checked output for master’s downstream admission and selection checks.
+            meta._numbering_result = NumberingResult.verified(meta, info)
+            meta.set_tmdb_info(info)
+            self._finalize_recognition(meta, file=bool(path), mtype_hint=hint)
+            if meta.skip_reason:
+                raise guard.Unconfirmed(meta.skip_reason)
+            if not meta.tmdb_info or meta.tmdb_id != info.get("id"):
+                raise guard.Unconfirmed("作品类型与文件内容冲突")
+            meta.note["recognition_path"] = via
+            return meta
+
+        try:
+            if len(text) > 4000:
+                return reject("发布名过长，无法安全核验")
+            if re.search(r"(?i)\[\s*\d+[-~]\d+\s*[+]\s*(?:SP|OVA|OAD)\b", text):
+                return reject("合集同时包含正片及特别篇，需分别确认")
+            rule = guard.select_rule(text, settings.get("rules", []))
+            meta = parse(False)
+            if rule:
+                guard.apply_rule(meta, rule, text, bool(path))
+                kind = MediaType.MOVIE if rule["type"] == "movie" else MediaType.TV
+                info = self.get_tmdb_info(kind, rule["tmdb_id"], chinese=chinese, append_to_response=append)
+                return verified(meta, info, "release_rule", rule)
+
+            guard.isolate_air_year(meta, text)
+            air_year = meta.note.get("episode_air_year")
+            if (path and (context.get("tmdb_info") or {}).get("media_type") == MediaType.TV
+                    and not meta.get_episode_list() and guard.numbering(text)[1] is None):
+                return reject("单文件缺少明确集号，不能套用下载任务编号")
+
+            # Do not let a weak match overwrite an authoritative download task.
+            # Look up the source separately; require agreement with the task below.
+            for fallback in (False, True):
+                if fallback:
+                    if not use_llm or not LLMMetaParser().is_enabled():
+                        break
+                    meta = parse(True)
+                    if air_year:
+                        meta.note["episode_air_year"] = air_year
+                    if not (meta.note.get("llm") or {}).get("applied"):
+                        break
+                if meta.skip_reason or not meta.get_name():
+                    continue
+                info = self.__search_media_info(meta_info=meta, mtype_hint=hint,
+                                                strict=True, chinese=chinese,
+                                                append_to_response=append)
+                if meta.skip_reason:
+                    return reject(meta.skip_reason)
+                if not info:
+                    continue
+                return verified(meta, info, "llm" if fallback else "rules")
+            return reject("作品或季集信息不足，保留待确认")
+        except guard.Unconfirmed as exc:
+            return reject(str(exc))
+        except Exception as exc:
+            # No partial metadata and no API credential-bearing exception strings.
+            return reject("自动识别校验中断（%s）" % type(exc).__name__)
+
     @_shares_candidate_details
     def get_media_info(self, title,
                        subtitle=None,
@@ -2309,8 +2397,13 @@ class Media:
             return None
         if not title:
             return None
-        # 识别
-        meta_info = MetaInfo(title, subtitle=subtitle, mtype=mtype, use_llm=use_llm)
+        from app.media.meta.release_guard import settings
+        guard = settings()
+        prepared = prepare_title(title) if guard.get("enabled") else None
+        if prepared and not prepared["fractional"] and not prepared["special"]:
+            return self._recognize_guarded(prepared, guard, subtitle=subtitle, hint=mtype,
+                                           chinese=chinese, append=append_to_response, use_llm=use_llm)
+        meta_info = MetaInfo(title, subtitle=subtitle, mtype=mtype, use_llm=use_llm, _prepared=prepared)
         if requires_confirmation(meta_info) and not (meta_info.note or {}).get("fractional_episode"):
             return self._finalize_recognition(
                 SpecialResolver(self).resolve(meta_info, mtype_hint=mtype), mtype_hint=mtype)
@@ -2549,6 +2642,8 @@ class Media:
                 task_identities.setdefault(ctx["task_key"], set()).add(identity(ctx["tmdb_info"]))
         confirmed_tasks = {}
         default_info, default_type, default_context = tmdb_info, media_type, download_context
+        from app.media.meta.release_guard import settings
+        guard = settings()
         # 遍历每个文件，看得出来的名称是不是不一样，不一样的先搜索媒体信息
         for file_path in file_list:
             identity_prepared = False
@@ -2599,6 +2694,18 @@ class Media:
                 if episode_target is not None:
                     manual_numbering.update(begin_episode=begin, end_episode=end,
                         total_episodes=(end if end is not None else begin) - begin + 1)
+                if (guard.get("enabled") and not manual_numbering and not bluray
+                        and file_path not in disc_paths and not fractions[file_path] and not specials[file_path]
+                        and (default_info is None or default_context)):
+                    if default_info and context and identity(default_info) != identity(context.get("tmdb_info") or {}):
+                        raise ValueError("人工作品与下载任务身份冲突")
+                    guarded = self._recognize_guarded(prepared[file_path], guard, hint=default_type,
+                                                      chinese=chinese, path=file_path, context=context)
+                    return_media_infos[file_path] = guarded
+                    if context and context.get("task_key") and guarded.tmdb_info and not guarded.skip_reason:
+                        task_identities.setdefault(context["task_key"], set()).add(identity(guarded.tmdb_info))
+                        confirmed_tasks[context["task_key"]] = guarded.tmdb_info
+                    continue
                 if specials[file_path] and not fractions[file_path]:
                     meta_info = MetaInfo(file_name, use_llm=not bool(download_context), _prepared=prepared[file_path])
                     manual = None

@@ -294,7 +294,15 @@ class Sync(object):
                         rmt_mode=target_info.get('syncmod'))
                 if not ret:
                     log.warn("【Sync】%s转移失败：%s" % (path, ret_msg))
-                    self.__record_unknown_files(files or [path], target_info)
+                    failed = files or [path]
+                    if (files and not target_info.get('onlylink') and not target_info.get('full_scan')
+                            and src_path == path and getattr(self.filetransfer, "_guard_monitor_size", False) is True):
+                        failed = self.filetransfer.filter_monitor_files(files)
+                        with lock:
+                            for item in set(files) - set(failed):
+                                if item in self._synced_files:
+                                    self._synced_files.remove(item)
+                    self.__record_unknown_files(failed, target_info)
                     continue
                 # 成功后释放事件去重；识别/转移失败仍走未识别，等待下载的项留队。
                 with lock:

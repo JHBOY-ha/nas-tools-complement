@@ -1,4 +1,5 @@
 import json
+import time
 import re
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -42,6 +43,7 @@ class LLMClient:
         self._extra_headers = self.__parse_mapping(self._config.get("extra_headers"))
         self._extra_query = self.__parse_mapping(self._config.get("extra_query"))
         self._client = None
+        self._payment_retry_at = 0.0
         self._enabled = StringUtils.to_bool(
             self._config.get("enable", self._config.get("enabled")), False
         )
@@ -69,6 +71,7 @@ class LLMClient:
                 log.warn(llm_log_message("LLM", "连接测试响应成功，但响应中不含 choices"))
                 return False
             self.__log_empty_content(choices[0], context="连接测试")
+            self._payment_retry_at = 0.0
             return True
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -88,7 +91,7 @@ class LLMClient:
 
     def complete_text(self, system_prompt, user_prompt, max_tokens=None,
                       timeout=None, max_retries=None):
-        if search_is_canceled() or not self.is_ready(require_enable=False):
+        if search_is_canceled() or not self.is_ready(require_enable=False) or time.monotonic() < self._payment_retry_at:
             return ""
         try:
             return self.__complete_openai(
@@ -99,6 +102,10 @@ class LLMClient:
                 max_retries=max_retries
             )
         except Exception as err:
+            if getattr(err, "status_code", None) == 402:
+                self._payment_retry_at = time.monotonic() + 900
+                log.error(llm_log_message("LLM", "HTTP 402，暂停自动请求 15 分钟，请检查账户余额"))
+                return ""
             ExceptionUtils.exception_traceback(err)
             self.__log_request_error(err, context="补全请求")
             return ""

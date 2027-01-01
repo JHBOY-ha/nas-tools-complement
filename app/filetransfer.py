@@ -91,6 +91,7 @@ class FileTransfer:
     _anime_category_flag = None
     _unknown_path = None
     _min_filesize = RMT_MIN_FILESIZE
+    _guard_monitor_size = False
     _filesize_cover = False
     _movie_dir_rmt_format = ""
     _movie_file_rmt_format = ""
@@ -174,6 +175,8 @@ class FileTransfer:
                 else:
                     self._unknown_path = []
             # 最小文件大小
+            from app.media.meta.release_guard import enabled
+            self._guard_monitor_size = enabled()
             min_filesize = media.get('min_filesize')
             if isinstance(min_filesize, int):
                 self._min_filesize = min_filesize * 1024 * 1024
@@ -896,14 +899,25 @@ class FileTransfer:
 
         # Older deployments may write unfinished .mkv files directly into a
         # watched directory. Check exact task membership before any publication
-        # or blacklist write; filename recognition still uses the local file.
+        # or blacklist write. No size decision may discard a growing file.
+        contexts = {}
         if in_from == SyncType.MON:
             from app.downloader import Downloader, DownloadNotReady
             try:
-                Downloader().check_monitored_files_complete(file_list)
+                if getattr(self, "_guard_monitor_size", False) is True:
+                    contexts = Downloader().check_monitored_files_complete(
+                        file_list, resolve_contexts=not tmdb_info and not download_context) or {}
+                    if not disc_paths:
+                        file_list = self.filter_monitor_files(file_list)
+                        if not file_list:
+                            return __finish_transfer(True, "文件低于目录监控大小限制")
+                else:
+                    Downloader().check_monitored_files_complete(file_list)
             except DownloadNotReady:
                 self.progress.end('filetransfer')
                 raise
+            except ValueError as error:
+                return __finish_transfer(False, str(error))
         # Old disc attempts could have recorded a blacklist before history completed.
         # Always verify directory contents instead of trusting that marker on retries.
         if in_from == SyncType.MON:
@@ -921,7 +935,7 @@ class FileTransfer:
         Medias = self.media.get_media_info_on_files(
             file_list, tmdb_info, media_type, season, episode[0],
             download_context=download_context,
-            bluray=bool(disc_paths))
+            bluray=bool(disc_paths), **({"download_contexts": contexts} if contexts else {}))
         if len(Medias or {}) != len(file_list):
             return __finish_transfer(False, "部分文件未能识别或与下载任务季集冲突，请核对")
         if not Medias:
@@ -932,6 +946,7 @@ class FileTransfer:
         self.progress.update(ptype="filetransfer", text=f"共 {len(Medias)} 个文件需要处理...")
 
         # 统计总的文件数、失败文件数、需要提醒的失败数
+        duplicate_count = 0
         failed_count = len(ignored_discs)
         alert_count = 0
         alert_messages = []
@@ -1083,7 +1098,8 @@ class FileTransfer:
                     # 有凭据时交给发布器校验；目标被外部替换也必须报错，不能
                     # 因已有历史而跳过验证并抹去待重试状态。
                     if already_exists and not pending_publication:
-                        log.info("【Rmt】%s 已在媒体库其他路径入库，跳过重复硬链接" % file_name)
+                        duplicate_count += 1
+                        log.info("【Rmt】%s 已在媒体库入库，跳过重复硬链接" % file_name)
                         if self.dbhelper.insert_transfer_blacklist(file_item) is False:
                             success_flag = False
                             failed_count += 1
@@ -1184,8 +1200,12 @@ class FileTransfer:
                                     continue
                                 handler_flag = True
                             else:
-                                log.warn("【Rmt】文件 %s 已存在" % ret_file_path)
-                                failed_count += 1
+                                if rmt_mode == RmtMode.LINK:
+                                    duplicate_count += 1
+                                    log.info("【Rmt】目标文件已存在，保留现有硬链接：%s" % ret_file_path)
+                                else:
+                                    log.warn("【Rmt】文件 %s 已存在" % ret_file_path)
+                                    failed_count += 1
                                 continue
                         else:
                             log.warn("【Rmt】文件 %s 已存在" % ret_file_path)
@@ -1370,7 +1390,8 @@ class FileTransfer:
                 # must not turn that successful transfer into a failed retry.
                 log.warn("【Rmt】字幕下载队列繁忙，媒体转移已完成，可稍后补下载字幕")
         # 总结
-        log.info("【Rmt】%s 处理完成，总数：%s，失败：%s" % (in_path, total_count, failed_count))
+        log.info("【Rmt】%s 处理完成，总数：%s，失败：%s，重复：%s"
+                 % (in_path, total_count, failed_count, duplicate_count))
         if alert_count > 0:
             self.message.send_transfer_fail_message(in_path, alert_count, "、".join(alert_messages))
         elif (failed_count == 0 and success_flag and rmt_mode == RmtMode.MOVE
@@ -1900,6 +1921,24 @@ class FileTransfer:
         season_name = re.sub(r"[-_\s.]*None", "", self._tv_season_rmt_format.format(**format_dict))
         file_name = re.sub(r"[-_\s.]*None", "", self._tv_file_rmt_format.format(**format_dict))
         return dir_name, season_name, file_name
+
+    def filter_monitor_files(self, paths):
+        """Apply the scan threshold to incoming events before identification."""
+        if not self._guard_monitor_size or not self._min_filesize:
+            return list(paths)
+        extras = ((Config().get_config("media") or {}).get("extras") or {}).get("enabled") is True
+        selected = []
+        for path in paths:
+            try:
+                if (os.path.getsize(path) < self._min_filesize
+                        and not extract_special(os.path.basename(path), extras)[1]):
+                    log.info("【Rmt】低于目录监控大小限制，忽略：%s" % path)
+                    continue
+            except OSError:
+                # A disappeared file is not a successful size-filter decision.
+                pass
+            selected.append(path)
+        return selected
 
     def check_ignore(self, file_list):
         """

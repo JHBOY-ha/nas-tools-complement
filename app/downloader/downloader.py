@@ -224,9 +224,10 @@ class Downloader:
         payload["tmdb_info"]["media_type"] = MediaType[payload["tmdb_info"]["media_type"]]
         return payload
 
-    def check_monitored_files_complete(self, file_list):
-        """Delay monitored files belonging to unfinished local torrent tasks."""
-        wanted = {os.path.realpath(path) for path in file_list}
+    def check_monitored_files_complete(self, file_list, *, resolve_contexts=False):
+        """Defer unfinished transfers and optionally collect exact tagged file bindings."""
+        wanted = {os.path.realpath(path): path for path in file_list}
+        contexts = {}
         wanted_dirs = None
         for kind, section, host in ((DownloaderType.QB, 'qbittorrent', 'qbhost'),
                                     (DownloaderType.TR, 'transmission', 'trhost')):
@@ -247,7 +248,11 @@ class Downloader:
                     # 100.00% can still have bytes left to write.
                     complete = torrent.left_until_done == 0 and not torrent.error and torrent.status not in {
                         'checking', 'check pending'}
-                if complete:
+                tags = torrent.get("tags") if kind == DownloaderType.QB else getattr(torrent, "labels", [])
+                if isinstance(tags, str):
+                    tags = [tag.strip() for tag in tags.split(",")]
+                if complete and not (resolve_contexts and any(
+                        tag.startswith("NASTOOL_CTX_") for tag in tags or [])):
                     continue
                 save_path = torrent.get('save_path') if kind == DownloaderType.QB else torrent.download_dir
                 if not save_path:
@@ -267,13 +272,27 @@ class Downloader:
                 # per batch, after finding an overlapping unfinished torrent.
                 if wanted_dirs is None:
                     wanted_dirs = [path for path in wanted if os.path.isdir(path)]
+                context = None
                 for item in files:
                     name = item.get('name') if kind == DownloaderType.QB else item.name
                     if not name:
                         continue
                     member = os.path.realpath(os.path.join(root, name))
-                    if member in wanted or any(PathUtils.is_path_in_path(path, member) for path in wanted_dirs):
-                        raise DownloadNotReady('下载任务尚未完成，稍后重试目录同步')
+                    if not complete:
+                        if member in wanted or any(PathUtils.is_path_in_path(path, member) for path in wanted_dirs):
+                            raise DownloadNotReady('下载任务尚未完成，稍后重试目录同步')
+                        continue
+                    if member not in wanted or not PathUtils.is_path_in_path(root, member):
+                        continue
+                    if context is None:
+                        context = self._get_download_context({"id": tid, "tags": tags}, kind)
+                        if not context:
+                            raise ValueError("已标记的下载任务缺少作品身份")
+                        context["allow_episode_fallback"] = len(files) == 1
+                    if wanted[member] in contexts:
+                        raise ValueError("同一文件属于多个已绑定任务，请核对")
+                    contexts[wanted[member]] = context
+        return contexts
 
     def download(self,
                  media_info,
@@ -1150,7 +1169,8 @@ class Downloader:
         selected = {name for name, episodes in episode_map.items()
                     if os.path.splitext(name)[1].lower() in RMT_MEDIAEXT and set(episodes).issubset(wanted)}
         covered = {number for name in selected for number in episode_map[name]}
-        if not covered:
+        from app.media.meta.release_guard import enabled
+        if not covered or (enabled() and covered != wanted):
             return []
         selected.update(name for name, episodes in episode_map.items() if set(episodes).issubset(covered))
 

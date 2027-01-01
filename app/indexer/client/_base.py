@@ -203,6 +203,8 @@ class _IIndexClient(metaclass=ABCMeta):
         """
         从检索结果中匹配符合资源条件的记录
         """
+        from app.media.meta.release_guard import enabled
+        guarded = enabled()
         ret_array = []
         index_sucess = 0
         index_rule_fail = 0
@@ -239,10 +241,12 @@ class _IIndexClient(metaclass=ABCMeta):
                 index_rule_fail += 1
                 continue
             # 识别种子名称
-            meta_info = MetaInfo(title=torrent_name, subtitle=description)
+            meta_info = (self.media.get_media_info(title=torrent_name, subtitle=description)
+                         if guarded else MetaInfo(title=torrent_name, subtitle=description))
             if search_is_canceled():
                 return []
-            if not meta_info.get_name():
+            if (not meta_info or not meta_info.get_name()
+                    or (guarded and (meta_info.skip_reason or not meta_info.tmdb_info))):
                 log.info(f"【{self.index_type}】{torrent_name} 无法识别到名称")
                 index_match_fail += 1
                 continue
@@ -274,7 +278,7 @@ class _IIndexClient(metaclass=ABCMeta):
             else:
                 # 0-识别并模糊匹配；1-识别并精确匹配
                 release_note = meta_info.note or {}
-                if meta_info.imdb_id \
+                if not guarded and meta_info.imdb_id \
                         and match_media.imdb_id \
                         and str(meta_info.imdb_id) == str(match_media.imdb_id) \
                         and not any(release_note.get(key) for key in
@@ -311,7 +315,8 @@ class _IIndexClient(metaclass=ABCMeta):
                     media_info = self.media.merge_media_info(meta_info, match_media)
                 else:
                     # 统一入口内部复用作品缓存，同时逐条验证发布编号与正式季集。
-                    media_info = self.media.get_media_info(title=torrent_name, subtitle=description, chinese=False)
+                    media_info = meta_info if guarded else self.media.get_media_info(
+                        title=torrent_name, subtitle=description, chinese=False)
                     if not media_info:
                         log.warn(f"【{self.index_type}】{torrent_name} 识别媒体信息出错！")
                         index_error += 1

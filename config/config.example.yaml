@@ -85,6 +85,10 @@ app:
 
 # 【配置媒体库信息】
 media:
+  # 开启后普通发布先核验规则，未找到候选时再用已启用的 LLM。详见 docs/verified-recognition.md。
+  recognition_guard:
+    enabled: false
+    rules: []
   # 特殊集只按明确证据映射；完整配置示例见 docs/meta-season-episode-recognition.md。
   special_episode_mappings: []
   # 本地附加内容默认关闭；启用时须指定 jellyfin、plex 或 emby。
