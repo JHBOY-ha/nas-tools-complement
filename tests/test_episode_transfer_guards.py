@@ -12,6 +12,49 @@ from tests import test_manual_episode_precedence as precedence
 from web.action import WebAction
 
 
+class MonitoredDownloadersTest(unittest.TestCase):
+    def setUp(self):
+        from app.downloader import Downloader
+        from app.utils.types import DownloaderType
+        self.kind = DownloaderType
+        self.loader = Downloader()
+        self.settings = {'-1': {'downloader': ''}}
+        self.enterContext(patch.object(self.loader, '_download_setting', self.settings))
+        self.config = {'pt': {'pt_client': 'qbittorrent', 'pt_monitor': False},
+                       'qbittorrent': {'qbhost': 'test-qb'}, 'transmission': {'trhost': 'test-tr'}}
+        cfg = self.enterContext(patch('app.downloader.downloader.Config'))
+        cfg.return_value.get_config.side_effect = self.config.get
+        self.client = self.enterContext(patch.object(self.loader, '_Downloader__get_client'))
+        self.client.return_value.get_torrents.return_value = ([], False)
+
+    def test_saved_inactive_endpoint_is_never_contacted(self):
+        for default, kind in [('qbittorrent', self.kind.QB), ('transmission', self.kind.TR)]:
+            with self.subTest(default=default):
+                self.config['pt']['pt_client'] = default
+                self.client.reset_mock()
+                self.loader.check_monitored_files_complete(['show.mkv'], resolve_contexts=True)
+                self.client.assert_called_once_with(kind)
+
+    def test_explicit_second_route_is_checked_once_and_fails_closed(self):
+        from app.downloader import DownloadNotReady
+        self.settings.update({'1': {'downloader': 'TR'}, '2': {'downloader': 'Transmission'}})
+        self.assertEqual(list(self.loader._monitored_downloaders()), [self.kind.QB, self.kind.TR])
+        self.client.return_value.get_torrents.side_effect = [([], False), ([], True)]
+        with self.assertRaisesRegex(DownloadNotReady, 'Transmission'):
+            self.loader.check_monitored_files_complete(['show.mkv'])
+
+    def test_active_downloader_error_still_defers(self):
+        from app.downloader import DownloadNotReady
+        self.client.return_value.get_torrents.return_value = ([], True)
+        with self.assertRaisesRegex(DownloadNotReady, 'Qbittorrent'):
+            self.loader.check_monitored_files_complete(['show.mkv'])
+        self.client.assert_called_once_with(self.kind.QB)
+
+    def test_no_default_preserves_legacy_safety_checks(self):
+        self.config.pop('pt')
+        self.assertEqual(list(self.loader._monitored_downloaders()), [self.kind.QB, self.kind.TR])
+
+
 class EpisodeFormatValidationTest(unittest.TestCase):
     def test_invalid_controls_fail_before_recognition(self):
         for details in ('-1', '4-3', '4,3', '1-2junk', '1,2,3', '1.5', True):

@@ -224,21 +224,35 @@ class Downloader:
         payload["tmdb_info"]["media_type"] = MediaType[payload["tmdb_info"]["media_type"]]
         return payload
 
+    def _monitored_downloaders(self):
+        """Check the default and explicit download routes, not saved credentials."""
+        config = Config()
+        default = (config.get_config('pt') or {}).get('pt_client')
+        selected = {ModuleConf.DOWNLOADER_DICT.get(default, DownloaderType.QB)}
+        for setting in self._download_setting.values():
+            override = self.__get_client_type(setting.get('downloader'))
+            if override:
+                selected.add(override)
+        # Legacy installations without a default may use either configured client.
+        for kind, section, host in ((DownloaderType.QB, 'qbittorrent', 'qbhost'),
+                                    (DownloaderType.TR, 'transmission', 'trhost')):
+            if default and kind not in selected:
+                continue
+            if (config.get_config(section) or {}).get(host):
+                yield kind
+
     def check_monitored_files_complete(self, file_list, *, resolve_contexts=False):
         """Defer unfinished transfers and optionally collect exact tagged file bindings."""
         wanted = {os.path.realpath(path): path for path in file_list}
         contexts = {}
         wanted_dirs = None
-        for kind, section, host in ((DownloaderType.QB, 'qbittorrent', 'qbhost'),
-                                    (DownloaderType.TR, 'transmission', 'trhost')):
-            if not (Config().get_config(section) or {}).get(host):
-                continue
+        for kind in self._monitored_downloaders():
             client = self.__get_client(kind)
             if not client:
-                raise DownloadNotReady('无法确认下载完成状态，稍后重试目录同步')
+                raise DownloadNotReady(f'{kind.value} 无法确认下载完成状态，稍后重试目录同步')
             torrents, error = client.get_torrents()
             if error:
-                raise DownloadNotReady('无法查询下载完成状态，稍后重试目录同步')
+                raise DownloadNotReady(f'{kind.value} 无法查询下载完成状态，稍后重试目录同步')
             for torrent in torrents:
                 if kind == DownloaderType.QB:
                     complete = torrent.get('progress', 0) >= 1 and torrent.get('state') not in {
