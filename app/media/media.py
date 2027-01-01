@@ -2310,6 +2310,28 @@ class Media:
 
     def _recognize_guarded(self, prepared, settings, *, subtitle=None, hint=None,
                            chinese=True, append=None, path=None, context=None, use_llm=True):
+        result = self._recognize_primary(prepared, settings, subtitle=subtitle, hint=hint,
+                                         chinese=chinese, append=append, path=path, context=context, use_llm=use_llm)
+        reason = getattr(result, "skip_reason", None)
+        if (not reason or settings.get("general_only") is not True or not use_llm
+                or not LLMMetaParser().can_review_candidates() or hint == MediaType.MOVIE
+                or not reason.startswith(("候选详情读取已达上限", "存在证据不足的同名候选", "多部作品名称",
+                                          "文件或发布标题标明的集号", "外部候选名称对应多部作品",
+                                          "完整标题与候选身份冲突", "原始发布名与候选作品缺少",
+                                          "Bangumi 候选检索不可用", "篇章下另含子标题", "篇章与明确季号冲突",
+                                          "作品或季集信息不足"))):
+            return result
+        from app.media.meta.extended_review import second_opinion
+        try:
+            checked = second_opinion(self, prepared["title"], prepared, subtitle, hint, path, context,
+                                     self.__candidate_all_names, self.__candidate_detail)
+            return checked or result
+        except Exception as exc:
+            log.warn("【Meta】二次复核未能确认作品 (%s)" % type(exc).__name__)
+            return result
+
+    def _recognize_primary(self, prepared, settings, *, subtitle=None, hint=None,
+                           chinese=True, append=None, path=None, context=None, use_llm=True):
         """Rules first, optional language model second. No mutable identity cache here."""
         from app.media.meta import release_guard as guard
 

@@ -22,17 +22,21 @@ PROMPT = """你负责核对影视发布名与 TMDB 的作品身份、放送季�
 仅有明确依据才选 merged，start 必须为该片段的起集。篇章命名能证明分季差异方可选 chapter。无法核对则返回 {}。"""
 
 
-def runs(detail, ident, season, count):
+def runs(detail, ident, season, count, *, dated_prefix=False):
     """Only expose contiguous, dated lists, without guessing missing air dates."""
     episodes = (detail or {}).get('episodes') or []
     if (not episodes or len(episodes) != count or detail.get('season_number') != season):
         return []
     spans = []
     previous = None
+    # Even an undated future tail must belong to this show and be contiguous.
     for n, ep in enumerate(episodes, 1):
         if (ep.get('episode_number') != n or ep.get('show_id') != ident
                 or ep.get('season_number') != season or not ep.get('id')):
             return []
+    for n, ep in enumerate(episodes, 1):
+        if dated_prefix and not ep.get('air_date') and not any(e.get('air_date') for e in episodes[n:]):
+            break
         try:
             date = datetime.date.fromisoformat(ep.get('air_date'))
         except (ValueError, TypeError):
