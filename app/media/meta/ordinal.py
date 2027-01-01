@@ -27,7 +27,11 @@ class OrdinalResolver:
         self.media = media
         self.evidence = SpecialResolver(media, cache)
         self.aliases = dict(DEFAULT_NAME_ALIASES)
-        self.aliases.update((Config().get_config("media") or {}).get("name_aliases") or {})
+        from app.media.meta.release_guard import general_only
+        if general_only():
+            self.aliases.clear()
+        else:
+            self.aliases.update((Config().get_config("media") or {}).get("name_aliases") or {})
 
     def names(self, meta):
         names = [meta.get_name(), meta.cn_name, meta.en_name]

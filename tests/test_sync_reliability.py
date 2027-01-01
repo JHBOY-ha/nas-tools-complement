@@ -59,7 +59,7 @@ def env():
                 MediaType=MediaType, Enum=Enum, MatchMode=NS(NORMAL='normal'), EpisodeFormat=EpisodeFormat,
                 log=Mock(), llm_log_message=llm_log_message, ExceptionUtils=Mock(), lock=threading.Lock(), urlencode=urlencode,
                 Config=lambda: NS(get_config=lambda key: {}),
-                DEFAULT_EPISODE_MAPPINGS=[], DEFAULT_NAME_ALIASES={},
+                DEFAULT_EPISODE_MAPPINGS=[], DEFAULT_NAME_ALIASES={}, general_only=lambda: False,
                 ANIME_GENREIDS=['16'], is_fansub_release_name=is_fansub_release_name,
                 LLMMetaParser=lambda: NS(get_alias_candidates=lambda **kwargs: []),
                 RmtMode=NS(LINK='link', MOVE='move', RCLONE='rclone', MINIO='minio'),

@@ -188,7 +188,8 @@ class SpecialResolver:
         return season, items[0]
 
     def configured_target(self, note, parent):
-        rules = (Config().get_config("media") or {}).get("special_episode_mappings") or []
+        from app.media.meta.release_guard import general_only
+        rules = [] if general_only() else (Config().get_config("media") or {}).get("special_episode_mappings") or []
         matches = []
         for rule in rules:
             if (tmdb_type(rule.get("source_type")) != identity(parent)[0]

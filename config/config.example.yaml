@@ -88,6 +88,8 @@ media:
   # 开启后普通发布先核验规则，未找到候选时再用已启用的 LLM。详见 docs/verified-recognition.md。
   recognition_guard:
     enabled: false
+    # 启用通用模式后忽略作品规则、内置和配置的别名与季集映射。
+    general_only: false
     rules: []
   # 特殊集只按明确证据映射；完整配置示例见 docs/meta-season-episode-recognition.md。
   special_episode_mappings: []

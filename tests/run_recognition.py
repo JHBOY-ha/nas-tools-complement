@@ -46,6 +46,7 @@ RECOGNITION_MODULES = (
     "tests.test_search_sessions",
     "tests.test_meta_llm_parser",
     "tests.test_release_guard",
+    "tests.test_general_recognition",
     "tests.test_sync_reliability",
     "tests.test_download_dedupe",
     "tests.test_rss_prefilter",

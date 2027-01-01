@@ -32,6 +32,11 @@ def enabled():
     return settings().get("enabled") is True
 
 
+def general_only():
+    options = settings()
+    return options.get("enabled") is True and options.get("general_only") is True
+
+
 def clean_title(value):
     return unicodedata.normalize("NFKC", html.unescape(str(value or ""))).strip()
 
@@ -231,6 +236,9 @@ def validate(meta, info, fetch_season, hint=None, context=None, rule=None, is_fi
             or any(ep.get("season_number", season) != season
                    or ep.get("show_id", info["id"]) != info["id"] for ep in entries)):
         raise Unconfirmed("TMDB 单集列表未能完整验证目标季集")
+    if not rule and general_only():
+        from app.media.meta.general_recognition import check_chapter_episode
+        check_chapter_episode(text, info, season, entries, episodes)
     year = (meta.note or {}).get("episode_air_year")
     if year and any(str(ep.get("air_date") or "")[:4] != year
                     for ep in entries if ep["episode_number"] in episodes):
@@ -260,7 +268,7 @@ def title_supported(raw, parsed_names, provider_names):
                any(other.startswith(name) for other in candidates) for name in parsed)
 
 
-def check_numbers(text, meta, is_file):
+def check_numbers(text, meta, is_file, *, verified_season=None):
     """Protect explicit numbering in releases without a reviewed mapping."""
     season, first, last = numbering(text)
     absolute = (meta.note or {}).get("absolute_episode_mapping") or {}
@@ -270,7 +278,7 @@ def check_numbers(text, meta, is_file):
         return
     if ((meta.note or {}).get("episode_mapping") or {}).get("provider") == "configured":
         return
-    if season is not None and meta.get_season_list() != [season]:
+    if season is not None and meta.get_season_list() != [verified_season or season]:
         raise Unconfirmed("发布季与候选季不一致，需确认编号映射")
     if first is not None:
         if last < first or first < 1 or last - first > 2000:

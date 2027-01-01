@@ -107,6 +107,9 @@ class LLMMetaParser(object):
     def is_enabled(self):
         return self._enabled
 
+    def can_review_candidates(self):
+        return self._enabled and self._search_context_enable
+
     def get_status(self, config=None):
         """
         测试连通性（用于设置页测试按钮）。传入 config 时仅使用表单中的临时配置，
@@ -162,14 +165,14 @@ class LLMMetaParser(object):
                 "季集号规则："
                 "1) begin_season 只填标题/副标题里明确出现的季标记（如 S01、Season 1、第1季、第二季）对应的数字，标题写第几季就填几，不要换算成 TMDB 的季号。"
                 "2) 含“月”字的时间表达（如 7月新番、04月新番、2022年7月番）是月份信息，不是季数，禁止据此填写 season。"
-                "3) 如果标题是“片名 + 单个数字”且没有明确季标记（例如“西部世界 12”），该数字优先视为单集，填写 begin_episode=12，不要推断多季或区间。"
+                "3) 如果标题是“片名 + 单个数字”且没有明确季标记，该数字优先视为单集，填写 begin_episode=12，不要推断多季或区间。"
                 "4) 只有原文明确出现区间（如 S01-S02、E01-E03、第1-3集）才填写 end_season/end_episode；单点值不要补 end 字段。"
                 "TMDB 季号规则（仅在给出 external_candidates.tmdb 的 seasons 时判断）："
                 "1) tmdb_season 只能取自候选 seasons 里的 n，不得自造；判断不出就省略。"
-                "2) 发布方写的季号与 TMDB 分季经常不一致：发布版“第4季”可能对应 TMDB 第1季，多季也可能被 TMDB 合并成第1季。要结合 seasons 的 name(季名/篇章名)、year(首播年份)、eps(集数) 判断标题实际对应哪一季，不要照抄标题里的季标记。"
-                "3) 标题或副标题里出现篇章名/arc 名且与某季 name 语义一致时（例如“飙马野郎”对应“飙马野郎篇”、“Steel Ball Run”对应“STEEL BALL RUN”），采用该季并把该季显示的季名回填到 tmdb_season_name。"
+                "2) 发布方写的季号与 TMDB 分季经常不一致：多个发布季可能被 TMDB 合并。要结合 seasons 的 name(季名/篇章名)、year(首播年份)、eps(集数) 判断标题实际对应哪一季，不要照抄标题里的季标记。"
+                "3) 标题或副标题里出现篇章名/arc 名且与某季 name 语义一致时，采用该季并把该季显示的季名回填到 tmdb_season_name。"
                 "4) 标题季标记与候选证据冲突时以候选证据为准；找不到任何证据时保持 begin_season 原值，不要改。"
-                "5) tmdb_episode 填该季内部的集号，用于发布方按放送季编号而 TMDB 合并成单季的情况（如发布版“第4季第18集”在 TMDB 是第1季第84集）；能确定才填，不确定就省略。"
+                "5) tmdb_episode 填该季内部的集号，用于发布方按放送季编号而 TMDB 合并成单季的情况；能确定才填，不确定就省略。"
                 "候选选择规则（external_candidates.tmdb 有多项时）："
                 "1) 优先选片名或别名与标题完全对应的一项；出现同名作品时，用标题/副标题里的年份与候选 year 对齐后再选。"
                 "2) 同名条目优先选带 imdb 或 tvdb 外链、votes 更高的那一项：那是 TMDB 的正式条目；没有外链的条目多是用户自建的重复条目（随时可能被合并删除），即使它的季结构看起来更贴合发布编号也不要选它。"

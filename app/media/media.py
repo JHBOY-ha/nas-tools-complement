@@ -22,6 +22,8 @@ from app.media.meta.fractional import episode_key, release_references
 from app.media.meta.release_groups import ReleaseGroupsMatcher
 from app.media.meta.special import normalized, requires_confirmation, download_block_reason
 from app.media.meta.special_resolver import SpecialResolver, identity
+from app.media.meta import general_recognition as general
+from app.media.meta.release_guard import general_only
 from app.media.meta.ordinal import OrdinalResolver, Evidence
 from app.media.meta.recognition import CANDIDATE_DETAIL_LIMIT, NumberingResult, NumberingState, RecognitionPending
 from app.media.meta.recognition import recognition_query_scope, query_tmdb
@@ -594,6 +596,22 @@ class Media:
             elif self.__compare_tmdb_names(name, names):
                 fuzzy.append((candidate, info, self.__match_tmdb_name_score(name, names)))
         limit_reason = "候选详情读取已达上限，仍有未检查的候选，无法确认唯一作品，保留待确认"
+        release = getattr(candidate_check, "release", None)
+        if release and not (unchecked or unknown_named) and len(ordered) > 1:
+            details = [self.__candidate_detail(MediaType.TV, item["id"], **options) for item in ordered]
+            if all(details):
+                preferred = general.prefer_full(release, name, details, self.__candidate_all_names)
+                if preferred:
+                    chosen = next(d for d in details if d["id"] == preferred)
+                    winner = valid_of([(chosen, chosen, 0)])
+                    if not winner:
+                        raise RecognitionPending("完整标题与候选身份冲突")
+                    return winner[0][1]
+        review = getattr(candidate_check, "review", None)
+        if review is not None:
+            review.clear()
+            if exact and not (unknown_named or unchecked):
+                review.extend(self.__candidate_detail(MediaType.TV, c["id"], **options) for c, _, _ in exact)
         valid = valid_of(exact, blocked=unknown_named)
         if len(valid) > 1:
             raise RecognitionPending("多部作品名称精确匹配，缺少年份、类型等区分证据，保留待确认")
@@ -1322,6 +1340,8 @@ class Media:
             raise ValueError("已有季集映射与当前作品或编号冲突，请重新解析发布编号")
         if info.get("media_type") != MediaType.TV:
             return
+        if general_only():
+            return
         mappings = (Config().get_config("media") or {}).get("episode_mappings", DEFAULT_EPISODE_MAPPINGS) or []
         if not mappings:
             return
@@ -2012,6 +2032,9 @@ class Media:
             return checked_candidates[key]
 
         check_tv_candidate.detail_options = dict(chinese=chinese, append_to_response=append_to_response)
+        if general_only():
+            check_tv_candidate.release = meta_info.org_string
+            check_tv_candidate.review = getattr(meta_info, "_review_candidates", None)
 
         if meta_info.type not in [MediaType.TV, MediaType.ANIME] and not meta_info.year:
             file_media_info = self.__search_multi_tmdb(file_media_name=query_name)
@@ -2064,8 +2087,10 @@ class Media:
                 else:
                     file_media_info = self.__search_multi_tmdb(file_media_name=cache_name)
         if not file_media_info and allow_aliases:
-            aliases = dict(DEFAULT_NAME_ALIASES)
-            aliases.update((Config().get_config("media") or {}).get("name_aliases") or {})
+            aliases = {}
+            if not general_only():
+                aliases.update(DEFAULT_NAME_ALIASES)
+                aliases.update((Config().get_config("media") or {}).get("name_aliases") or {})
             # 规则名与 LLM 名都作为检索词试一次，避免某一侧译名失配导致整条识别失败
             llm_note = (getattr(meta_info, "note", None) or {}).get("llm") or {}
             fallback_names = [aliases.get(query_name), getattr(meta_info, "en_name", None)]
@@ -2290,6 +2315,7 @@ class Media:
 
         original = prepared["original"]
         text = guard.clean_title(prepared["title"])
+        general_mode = settings.get("general_only") is True
         context = context or {}
 
         def reject(reason):
@@ -2307,9 +2333,14 @@ class Media:
             if meta.skip_reason:
                 raise guard.Unconfirmed(meta.skip_reason)
             if not rule:
-                guard.prepare_ordinary(meta, info, text, bool(path))
-                guard.check_numbers(text, meta, bool(path))
-                if not guard.title_supported(text, [meta.cn_name, meta.en_name], self.__candidate_all_names(info)):
+                names = self.__candidate_all_names(info)
+                if via != "context_review":
+                    guard.prepare_ordinary(meta, info, text, bool(path))
+                    target = general.refine(meta, info, text, names, self.tv) if general_mode else None
+                    guard.check_numbers(text, meta, bool(path), verified_season=target)
+                source = general.base(text) if general_mode else text
+                if not guard.title_supported(source, [meta.cn_name, meta.en_name], names) and not (
+                        general_mode and general.combined_title(source, info)):
                     raise guard.Unconfirmed("原始发布名与候选作品缺少独立名称证据")
             guard.validate(meta, info, self.get_tmdb_tv_season_detail, hint=hint, context=context,
                            rule=rule, is_file=bool(path), text=text)
@@ -2329,7 +2360,7 @@ class Media:
                 return reject("发布名过长，无法安全核验")
             if re.search(r"(?i)\[\s*\d+[-~]\d+\s*[+]\s*(?:SP|OVA|OAD)\b", text):
                 return reject("合集同时包含正片及特别篇，需分别确认")
-            rule = guard.select_rule(text, settings.get("rules", []))
+            rule = None if general_mode else guard.select_rule(text, settings.get("rules", []))
             meta = parse(False)
             if rule:
                 guard.apply_rule(meta, rule, text, bool(path))
@@ -2356,10 +2387,21 @@ class Media:
                         break
                 if meta.skip_reason or not meta.get_name():
                     continue
+                review = general_mode and not fallback and use_llm and LLMMetaParser().can_review_candidates()
+                if review:
+                    meta._review_candidates = []
                 info = self.__search_media_info(meta_info=meta, mtype_hint=hint,
                                                 strict=True, chinese=chinese,
                                                 append_to_response=append)
+                candidates = vars(meta).pop("_review_candidates", [])
                 if meta.skip_reason:
+                    if candidates and meta.skip_reason.startswith(("多部作品名称精确匹配", "存在证据不足的同名候选")):
+                        from app.media.meta.context_review import review as review_candidates
+                        guard.check_numbers(text, meta, bool(path))
+                        picked = review_candidates(meta, text, candidates, self.get_tmdb_tv_season_detail,
+                                                   self.__candidate_all_names)
+                        if picked:
+                            return verified(meta, picked, "context_review")
                     return reject(meta.skip_reason)
                 if not info:
                     continue
